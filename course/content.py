@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing_extensions import override
-
 
 __copyright__ = "Copyright (C) 2014 Andreas Kloeckner"
 
@@ -29,6 +27,7 @@ THE SOFTWARE.
 import datetime
 import html.parser as html_parser
 import os
+import posixpath
 import re
 from collections.abc import (
     Set as AbstractSet,  # ruff:ignore[typing-only-standard-library-import]
@@ -67,6 +66,7 @@ from pydantic import (
     ValidationInfo,
     model_validator,
 )
+from typing_extensions import override
 from yaml import safe_load as load_yaml
 
 from course.constants import (
@@ -82,13 +82,14 @@ from course.repo import (
     CACHE_KEY_ROOT,
     PYTHON_CLASS_REPO_PREFIX,
     PYTHON_CLASS_REPO_REGISTRY,
-    FileSystemFakeRepo,
+    GitRepo,
     NoRevisionNeeded,
     PythonClassFakeRepo,
     RevisionID_ish,
     SubdirRepoWrapper,
     deserialize_revision,
     get_repo_blob_data_cached,
+    get_repo_cache_key,
     get_repo_tree,
     serialize_revision,
 )
@@ -112,8 +113,10 @@ from course.validation import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
 
+    from markdown import Markdown
+
     from course.models import Course, Participation
-    from course.repo import Repo_ish
+    from course.repo import Repo
 
 
 T = TypeVar("T")
@@ -978,14 +981,14 @@ def get_course_repo_path(course: Course) -> Path:
     return Path(settings.GIT_ROOT) / course.identifier
 
 
-def get_course_repo(course: Course) -> Repo_ish:
+def get_course_repo(course: Course) -> Repo:
     if course.git_source.startswith(PYTHON_CLASS_REPO_PREFIX):
         return PythonClassFakeRepo(
             PYTHON_CLASS_REPO_REGISTRY[
                 course.git_source[len(PYTHON_CLASS_REPO_PREFIX):]])
 
-    from dulwich.repo import Repo
-    repo = Repo(get_course_repo_path(course))
+    from dulwich.repo import Repo as DulwichRepo
+    repo = GitRepo(DulwichRepo(get_course_repo_path(course)))
 
     if course.course_root_path:
         return SubdirRepoWrapper(repo, course.course_root_path)
@@ -994,7 +997,7 @@ def get_course_repo(course: Course) -> Repo_ish:
 
 
 def is_repo_file_accessible_as(
-        access_kinds: list[str], repo: Repo_ish, commit_sha: RevisionID_ish, path: str
+        access_kinds: list[str], repo: Repo, commit_sha: RevisionID_ish, path: str
         ) -> bool:
     """
     Check of a file in a repo directory is accessible.  For example,
@@ -1005,8 +1008,8 @@ def is_repo_file_accessible_as(
     :arg commit_sha: A byte string containing the commit hash
     """
 
-    # set the path to .attributes.yml
-    attributes_path = os.path.join(os.path.dirname(path), ATTRIBUTES_FILENAME)
+    # Git paths use POSIX separators, regardless of the host operating system.
+    attributes_path = posixpath.join(posixpath.dirname(path), ATTRIBUTES_FILENAME)
 
     vctx = ValidationContext(repo, commit_sha)
     # retrieve the .attributes.yml structure
@@ -1019,18 +1022,14 @@ def is_repo_file_accessible_as(
         # no attributes file: not accessible
         return False
 
-    path_basename = os.path.basename(path)
+    path_basename = posixpath.basename(path)
 
     access_patterns: list[str] = []
     for kind in access_kinds:
         access_patterns.extend(attributes.access_if_has_role.get(kind, []))
 
     from fnmatch import fnmatch
-    for pattern in access_patterns:
-        if fnmatch(path_basename, pattern):
-            return True
-
-    return False
+    return any(fnmatch(path_basename, pattern) for pattern in access_patterns)
 
 # }}}
 
@@ -1114,7 +1113,7 @@ def process_yaml_for_expansion(yaml_str: str) -> str:
 
 
 class GitTemplateLoader:
-    def __init__(self, repo: Repo_ish, commit_sha: RevisionID_ish) -> None:
+    def __init__(self, repo: Repo, commit_sha: RevisionID_ish) -> None:
         self.repo = repo
         self.commit_sha = commit_sha
 
@@ -1164,7 +1163,7 @@ class YamlBlockEscapingFileSystemLoader:
 
 
 def expand_yaml_macros(
-            repo: Repo_ish,
+            repo: Repo,
             commit_sha: RevisionID_ish,
             yaml_str: str
         ) -> str:
@@ -1202,7 +1201,7 @@ def expand_yaml_macros(
 # {{{ repo yaml getting
 
 def get_raw_yaml_from_repo(
-        repo: Repo_ish, full_name: str, commit_sha: RevisionID_ish) -> Any:
+        repo: Repo, full_name: str, commit_sha: RevisionID_ish) -> Any:
     """Return decoded YAML data structure from
     the given file in *repo* at *commit_sha*.
 
@@ -1212,7 +1211,7 @@ def get_raw_yaml_from_repo(
     from urllib.parse import quote_plus
     cache_key = "%RAW%%2".join((
         CACHE_KEY_ROOT,
-        quote_plus(str(repo.controldir())),
+        get_repo_cache_key(repo),
         quote_plus(full_name),
         serialize_revision(commit_sha),
         ))
@@ -1244,7 +1243,7 @@ LINE_HAS_INDENTING_TABS_RE = re.compile(r"^\s*\t\s*", re.MULTILINE)
 
 
 def get_yaml_from_repo(
-        repo: Repo_ish | FileSystemFakeRepo,
+        repo: Repo,
         full_name: str,
         commit_sha: RevisionID_ish,
         tolerate_tabs: bool = False,
@@ -1267,7 +1266,7 @@ def get_yaml_from_repo(
 def get_model_from_repo(
         vctx: ValidationContext,
         model_ta: TypeAdapter[ModelT],
-        repo: Repo_ish | FileSystemFakeRepo,
+        repo: Repo,
         full_name: str,
         commit_sha: RevisionID_ish,
         cached: bool = True,
@@ -1288,7 +1287,7 @@ def get_model_from_repo(
             from urllib.parse import quote_plus
             cache_key = "%%%2".join(
                     (CACHE_KEY_ROOT,
-                        quote_plus(str(repo.controldir())), quote_plus(full_name),
+                        get_repo_cache_key(repo), quote_plus(full_name),
                         serialize_revision(commit_sha)))
 
             def_cache = cache.caches["default"]
@@ -1379,11 +1378,15 @@ class PreserveFragment:
 
 
 class LinkFixerTreeprocessor(Treeprocessor):
-    def __init__(self, md, course, commit_sha, reverse_func):
+    def __init__(self,
+                 md: Markdown,
+                 course: Course | None,
+                 commit_sha: RevisionID_ish,
+                 reverse_func: Callable[..., str] | None) -> None:
         Treeprocessor.__init__(self)
         self.md = md
         self.course = course
-        self.commit_sha = commit_sha
+        self.commit_sha: RevisionID_ish = commit_sha
         self.reverse_func = reverse_func
 
     def reverse(self, viewname: str, args: tuple[Any, ...]) -> str:
@@ -1402,6 +1405,7 @@ class LinkFixerTreeprocessor(Treeprocessor):
             else:
                 new_args.append(arg)
 
+        assert self.reverse_func is not None
         result = self.reverse_func(viewname, args=new_args)
 
         if frag is not None:
@@ -1438,20 +1442,16 @@ class LinkFixerTreeprocessor(Treeprocessor):
                                 self.get_course_identifier(),
                                 PreserveFragment(page_path)))
 
-            elif url.startswith("media:"):
-                media_path = url[6:]
-                return self.reverse("relate-get_media",
-                            args=(
-                                self.get_course_identifier(),
-                                self.commit_sha.decode(),
-                                PreserveFragment(media_path)))
-
             elif url.startswith("repo:"):
                 path = url[5:]
+                if self.commit_sha is NoRevisionNeeded:
+                    return self.reverse("relate-get_current_repo_file",
+                                args=(self.get_course_identifier(),
+                                      PreserveFragment(path)))
                 return self.reverse("relate-get_repo_file",
                             args=(
                                 self.get_course_identifier(),
-                                self.commit_sha.decode(),
+                                serialize_revision(self.commit_sha),
                                 PreserveFragment(path)))
 
             elif url.startswith("repocur:"):
@@ -1561,7 +1561,7 @@ JINJA_PREFIX = "[JINJA]"
 
 def expand_markup(
         course: Course | None,
-        repo: Repo_ish,
+        repo: Repo,
         commit_sha: RevisionID_ish,
         text: str,
         use_jinja: bool = True,
@@ -1618,7 +1618,7 @@ def filter_html_attributes(tag: str, name: str, value: str):
 
 def markup_to_html(
         course: Course | None,
-        repo: Repo_ish,
+        repo: Repo,
         commit_sha: RevisionID_ish,
         text: str,
         reverse_func: Callable[[str], str] | None = None,
@@ -1648,7 +1648,8 @@ def markup_to_html(
             import hashlib
             cache_key = ("markup:v9:%s:%d:%s:%s:%s%s"
                     % (CACHE_KEY_ROOT,
-                       course.id, course.trusted_for_markup, str(commit_sha),
+                       course.id, course.trusted_for_markup,
+                       serialize_revision(commit_sha),
                        hashlib.md5(text.encode("utf-8")).hexdigest(),
                        ":NOCODEHILITE" if disable_codehilite else ""
                        ))
@@ -1801,7 +1802,7 @@ def get_processed_page_chunks(
 # {{{ repo desc getting
 
 def get_staticpage_desc(
-            repo: Repo_ish,
+            repo: Repo,
             course: Course,
             commit_sha: RevisionID_ish,
             filename: str
@@ -1813,7 +1814,7 @@ def get_staticpage_desc(
 
 
 def get_flow_desc(
-        repo: Repo_ish, course: Course, flow_id: str,
+        repo: Repo, course: Course, flow_id: str,
         commit_sha: RevisionID_ish, tolerate_tabs: bool = False) -> FlowDesc:
     """
     :arg tolerate_tabs: At one point, Relate accepted tabs
@@ -1857,21 +1858,13 @@ class CourseCommitSHADoesNotExist(Exception):
 def get_course_commit_sha(
         course: Course,
         participation: Participation | None,
-        repo: Repo_ish | None = None,
+        repo: Repo | None = None,
         raise_on_nonexistent_preview_commit: bool | None = False
         ) -> RevisionID_ish:
     sha = deserialize_revision(course.active_git_commit_sha)
 
-    def is_commit_sha_valid(repo: Repo_ish, commit_sha: RevisionID_ish) -> bool:
-        if isinstance(commit_sha, type):
-            assert commit_sha is NoRevisionNeeded
-            return True
-
-        if isinstance(repo, SubdirRepoWrapper):
-            repo = repo.repo
-        try:
-            repo[commit_sha]
-        except KeyError:
+    def is_commit_sha_valid(repo: Repo, commit_sha: RevisionID_ish) -> bool:
+        if not repo.has_revision(commit_sha):
             if raise_on_nonexistent_preview_commit:
                 raise CourseCommitSHADoesNotExist(
                     _("Preview revision '{}' does not exist").format(
@@ -1895,7 +1888,7 @@ def get_course_commit_sha(
     return sha
 
 
-def list_flow_ids(repo: Repo_ish, commit_sha: RevisionID_ish) -> list[str]:
+def list_flow_ids(repo: Repo, commit_sha: RevisionID_ish) -> list[str]:
     flow_ids: list[str] = []
     try:
         flows_tree = get_repo_tree(repo, "flows", commit_sha)

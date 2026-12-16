@@ -784,8 +784,9 @@ class ExamFacilityMiddleware:
                     set_pretend_facilities]
                 or request.path.startswith("/saml2")
                 or request.path.startswith("/select2")
-                or ((request.user.is_staff
-                    or request.user.has_perm("course.can_issue_exam_tickets"))
+                or (is_authed(request.user)
+                    and (request.user.is_staff
+                        or request.user.has_perm("course.can_issue_exam_tickets"))
                     and resolver_match.func == issue_exam_ticket)):
             ok = True
 
@@ -812,6 +813,7 @@ class ExamLockdownMiddleware:
 
     def __call__(self, request: RelateHttpRequest):
         request.relate_exam_lockdown = False
+        request.relate_exam_lockdown_course_id = None
 
         if SESSION_LOCKED_TO_FLOW_PK in request.session:
             exam_flow_session_pk = request.session[SESSION_LOCKED_TO_FLOW_PK]
@@ -825,6 +827,7 @@ class ExamLockdownMiddleware:
                 raise PermissionDenied(msg)
 
             request.relate_exam_lockdown = True
+            request.relate_exam_lockdown_course_id = exam_flow_session.course.pk
 
             from django.urls import resolve
             resolver_match = resolve(request.path)
@@ -966,6 +969,8 @@ class ExamAccessForm(StyledForm):
 def access_exam(pctx: CoursePageContext):
     if pctx.participation is None:
         raise PermissionDenied(_("must be logged in to access an exam"))
+
+    assert is_authed(pctx.request.user)
 
     from course.views import get_now_or_fake_time
     now_datetime = get_now_or_fake_time(pctx.request)

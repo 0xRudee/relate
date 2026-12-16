@@ -182,20 +182,19 @@ class GradePageVisitTest(SingleCourseQuizPageTestMixin, TestCase):
     # patching tests for flow.grade_page_visits
     def test_not_is_submitted_answer(self):
         visit = mock.MagicMock()
-        visit_grade_model = mock.MagicMock()
         visit.is_submitted_answer = False
 
         expected_error_msg = "cannot grade ungraded answer"
         with self.assertRaises(RuntimeError) as cm:
-            flow.grade_page_visit(visit, visit_grade_model)
+            flow.grade_page_visit(visit)
         self.assertIn(expected_error_msg, str(cm.exception))
 
         with self.assertRaises(RuntimeError) as cm:
-            flow.grade_page_visit(visit, visit_grade_model, {"key": "value"})
+            flow.grade_page_visit(visit, {"key": "value"})
         self.assertIn(expected_error_msg, str(cm.exception))
 
         with self.assertRaises(RuntimeError) as cm:
-            flow.grade_page_visit(visit, visit_grade_model, {"key": "value"}, False)
+            flow.grade_page_visit(visit, {"key": "value"}, False)
         self.assertIn(expected_error_msg, str(cm.exception))
 
     def test_page_answer_not_gradable(self):
@@ -3420,6 +3419,27 @@ class GetAndCheckFlowSessionTest(SingleCourseTestMixin, TestCase):
         expected_error_msg = "may not view other people's sessions"
         self.assertIn(expected_error_msg, str(cm.exception))
 
+    def test_not_my_session_null_participation_other_user(self):
+        # A session with null participation but a real user owner must not be
+        # accessible to an unenrolled requester.
+        other_user = factories.UserFactory()
+        other_session = factories.FlowSessionFactory(
+            course=self.course, participation=None, user=other_user
+        )
+
+        for requester in [AnonymousUser(), factories.UserFactory(),
+                self.student_participation.user]:
+            with self.subTest(requester=requester):
+                pctx = self.get_pctx(request_user=requester)
+                with self.assertRaises(PermissionDenied):
+                    flow.get_and_check_flow_session(
+                        pctx, flow_session_id=other_session.pk)
+
+        pctx = self.get_pctx(request_user=other_user)
+        self.assertEqual(
+            flow.get_and_check_flow_session(pctx, flow_session_id=other_session.pk),
+            other_session)
+
     def test_view_student_session(self):
         student_session = factories.FlowSessionFactory(
             course=self.course, participation=self.student_participation
@@ -4818,6 +4838,47 @@ class UpdatePageBookmarkStateTest(SingleCourseQuizPageTestMixin, TestCase):
                 flow_session=self.flow_session, page_ordinal=1)
             self.assertEqual(fpd.bookmarked, False)
 
+    def test_foreign_course_session(self):
+        # A session belonging to another course must not be bookmarkable
+        # through this course's URL.
+        another_course = factories.CourseFactory(identifier="another-course")
+        foreign_fs = self.flow_session
+        foreign_fs.course = another_course
+        foreign_fs.participation = None
+        foreign_fs.user = None
+        foreign_fs.save()
+        self.client.logout()
+        resp = self.client.post(
+            self.get_update_page_bookmark_state_url(
+                1, course_identifier=self.course.identifier,
+                flow_session_id=foreign_fs.pk),
+            data={"bookmark_state": "1"})
+        self.assertEqual(resp.status_code, 404)
+        fpd = models.FlowPageData.objects.get(
+            flow_session=foreign_fs, page_ordinal=1)
+        self.assertFalse(fpd.bookmarked)
+
+    def test_null_participation_session_ownership(self):
+        self.flow_session.participation = None
+        self.flow_session.user = self.student_participation.user
+        self.flow_session.save()
+
+        for requester in [None, factories.UserFactory()]:
+            with self.subTest(requester=requester):
+                self.client.logout()
+                if requester is not None:
+                    self.client.force_login(requester)
+                resp = self.client.post(
+                    self.get_update_page_bookmark_state_url(1),
+                    data={"bookmark_state": "1"})
+                self.assertEqual(resp.status_code, 403)
+                fpd = models.FlowPageData.objects.get(
+                    flow_session=self.flow_session, page_ordinal=1)
+                self.assertFalse(fpd.bookmarked)
+
+        self.client.force_login(self.student_participation.user)
+        self.test_success()
+
 
 class UpdateExpirationModeTest(SingleCourseQuizPageTestMixin, TestCase):
     # test flow.update_expiration_mode
@@ -4917,6 +4978,49 @@ class UpdateExpirationModeTest(SingleCourseQuizPageTestMixin, TestCase):
             fs = models.FlowSession.objects.last()
             self.assertEqual(fs.expiration_mode,
                              constants.FlowSessionExpirationMode.end)
+
+    def test_foreign_course_session(self):
+        # A session belonging to another course must not be modifiable
+        # through this course's URL.
+        another_course = factories.CourseFactory(identifier="another-course")
+        foreign_fs = self.flow_session
+        foreign_fs.course = another_course
+        foreign_fs.participation = None
+        foreign_fs.user = None
+        foreign_fs.save()
+        self.client.logout()
+        resp = self.client.post(
+            self.get_relate_update_expiration_mode_url(
+                course_identifier=self.course.identifier,
+                flow_session_id=foreign_fs.pk),
+            data={"expiration_mode":
+                      constants.FlowSessionExpirationMode.roll_over})
+        self.assertEqual(resp.status_code, 404)
+        foreign_fs.refresh_from_db()
+        self.assertEqual(foreign_fs.expiration_mode,
+                         constants.FlowSessionExpirationMode.end)
+
+    def test_null_participation_session_ownership(self):
+        self.flow_session.participation = None
+        self.flow_session.user = self.student_participation.user
+        self.flow_session.save()
+
+        for requester in [None, factories.UserFactory()]:
+            with self.subTest(requester=requester):
+                self.client.logout()
+                if requester is not None:
+                    self.client.force_login(requester)
+                resp = self.client.post(
+                    self.get_relate_update_expiration_mode_url(),
+                    data={"expiration_mode":
+                              constants.FlowSessionExpirationMode.roll_over})
+                self.assertEqual(resp.status_code, 403)
+                self.flow_session.refresh_from_db()
+                self.assertEqual(self.flow_session.expiration_mode,
+                                 constants.FlowSessionExpirationMode.end)
+
+        self.client.force_login(self.student_participation.user)
+        self.test_success()
 
 
 class RegradeFlowsViewTest(SingleCourseQuizPageTestMixin, TestCase):

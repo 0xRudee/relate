@@ -58,6 +58,7 @@
       <h1> {% trans "Grading" %}: <tt>{{ flow_identifier}} - {{ page_data.group_id }}/{{ page_data.page_id }}</tt> </h1>
 
       {% include "base-page-top.html" %}
+      {% include "course/gradebook-participant-toggle.html" %}
 
       {# {{{ header table #}
       <table class="table table-condensed">
@@ -66,7 +67,7 @@
           <tr>
             <td>{% trans "Flow session" %}</td>
             <td>
-              <tt><a href="{% url "relate-view_single_grade" course.identifier flow_session.participation.id grading_opportunity.id %}"><i class="bi bi-arrow-90deg-up"></i> {{ flow_identifier }}</a></tt>
+              <tt><a href="{% url "relate-view_single_grade" course.identifier flow_session.participation.id grading_opportunity.id %}?stats_only_participants={{ request.GET.stats_only_participants|default:'1' }}"><i class="bi bi-arrow-90deg-up"></i> {{ flow_identifier }}</a></tt>
               <span class="sensitive">
               {% if not pperm.view_participant_masked_profile %}
                   {# Translators: the grade information "for" a participant #}
@@ -126,7 +127,7 @@
                 <button
                     class="btn btn-sm btn-outline-secondary dropdown-toggle"
                     type="button" id="past-submission-and-grades_dropdown_button"
-                    hx-get='{% url "relate-get_prev_grades_dropdown_content" course.identifier flow_session.id page_ordinal prev_grade_id %}'
+                    hx-get='{% url "relate-get_prev_grades_dropdown_content" course.identifier flow_session.id page_ordinal prev_grade_id %}?stats_only_participants={{ request.GET.stats_only_participants|default:"1" }}'
                     hx-target="#past-submission-and-grades_dropdown_content"
                     data-bs-toggle="dropdown">
                   {% trans "Past submissions/grades" %}
@@ -147,7 +148,17 @@
           <td>{% trans "Graded" %}</td>
           <td>
             {% if shown_grade != None %}
-              {% if shown_grade.grader == None %}
+              {% if shown_grade.ai_generated_by %}
+                <span class="badge text-bg-warning">AI</span>
+                {% blocktrans trimmed with model_name=shown_grade.ai_generated_by %}
+                {{ model_name }}
+                {% endblocktrans %}
+                {% if shown_grade.grader != None %}
+                  {% blocktrans trimmed with grader_name=shown_grade.grader.get_full_name %}
+                  (initiated by {{ grader_name }})
+                  {% endblocktrans %}
+                {% endif %}
+              {% elif shown_grade.grader == None %}
                 {% trans "(autograded)" %}
               {% else %}
                 {# Translators: the grade is awarded "by" some humman grader. #}
@@ -166,13 +177,13 @@
         <tr>
           <td>
             {% if prev_flow_session_id != None %}
-              <a href="{% url "relate-grade_flow_page" course.identifier prev_flow_session_id page_data.page_ordinal %}"
+              <a href="{% url "relate-grade_flow_page" course.identifier prev_flow_session_id page_data.page_ordinal %}?stats_only_participants={{ request.GET.stats_only_participants|default:'1' }}"
                  accesskey="p" class="btn btn-secondary" title="Alt/Cmd(+Shift+)p"><i class="bi bi-chevron-left"></i></a>
             {% else %}
               <a href="#" class="btn btn-secondary disabled"><i class="bi bi-chevron-left"></i></a>
             {% endif %}
             {% if next_flow_session_id %}
-              <a href="{% url "relate-grade_flow_page" course.identifier next_flow_session_id page_data.page_ordinal %}"
+              <a href="{% url "relate-grade_flow_page" course.identifier next_flow_session_id page_data.page_ordinal %}?stats_only_participants={{ request.GET.stats_only_participants|default:'1' }}"
                  accesskey="n" class="btn btn-secondary" title="Alt/Cmd+(Shift+)n"><i class="bi bi-chevron-right"></i></a>
             {% else %}
               <a href="#" class="btn btn-secondary disabled"><i class="bi bi-chevron-right"></i></a>
@@ -189,13 +200,13 @@
         <tr>
           <td>
             {% if page_data.page_ordinal > 0 %}
-              <a href="{% url "relate-grade_flow_page" course.identifier flow_session.id page_data.previous_ordinal %}"
+              <a href="{% url "relate-grade_flow_page" course.identifier flow_session.id page_data.previous_ordinal %}?stats_only_participants={{ request.GET.stats_only_participants|default:'1' }}"
                   class="btn btn-secondary"><i class="bi bi-chevron-left"></i></a>
             {% else %}
               <a href="#" class="btn btn-secondary disabled"><i class="bi bi-chevron-left"></i></a>
             {% endif %}
             {% if page_data.next_ordinal < flow_session.page_count %}
-              <a href="{% url "relate-grade_flow_page" course.identifier flow_session.id page_data.next_ordinal %}"
+              <a href="{% url "relate-grade_flow_page" course.identifier flow_session.id page_data.next_ordinal %}?stats_only_participants={{ request.GET.stats_only_participants|default:'1' }}"
                   class="btn btn-secondary"><i class="bi bi-chevron-right"></i></a>
             {% else %}
               <a href="#" class="btn btn-secondary disabled"><i class="bi bi-chevron-right"></i></a>
@@ -205,16 +216,23 @@
           <td>
             {{ page_ordinal }}
             &middot;
-            <a href="{% url "relate-view_flow_page" course.identifier flow_session.id page_ordinal %}">{% trans "View in flow" %}</a>
+            <a href="{% url "relate-view_flow_page" course.identifier flow_session.id page_ordinal %}?stats_only_participants={{ request.GET.stats_only_participants|default:'1' }}">{% trans "View in flow" %}</a>
           </td>
         </tr>
+
       </table>
       {# }}} #}
 
       {# {{{ grading form #}
 
       {% if grading_form_html != None %}
-        {{ grading_form_html|safe }}
+        {% if viewing_prev_grade %}
+          <fieldset disabled>
+            {{ grading_form_html|safe }}
+          </fieldset>
+        {% else %}
+          {{ grading_form_html|safe }}
+        {% endif %}
       {% endif %}
 
       {# }}} #}
@@ -248,6 +266,10 @@
 
     function setFeedback(p) {
       const view = getFeedbackCodemirror();
+      if (!view) {
+        $("#id_feedback_text").val(p);
+        return;
+      }
       const transaction = view.state.update({
         changes: {
           from: 0,
@@ -352,30 +374,8 @@
 
     function processFeedbackChange(feedbackText) {
       try {
-        let maxPoints = null;
-        let points = null;
-
-        rlUtils.parsePointsSpecs(feedbackText).forEach(
-              pspec => {
-                    if (pspec.points !== null) {
-                      if (points === null)
-                        points = 0;
-
-                      points += pspec.points;
-                    }
-                    else {
-                      throw new Error("Not applying points total when a pts spec "
-                            + "is missing a point value.");
-                    }
-
-
-                    if (pspec.maxPoints !== null)
-                    {
-                          if (maxPoints === null)
-                            maxPoints = 0;
-                          maxPoints += pspec.maxPoints;
-                        }
-                  })
+        const { points, maxPoints } = rlUtils.sumPointsSpecs(
+          rlUtils.parsePointsSpecs(feedbackText));
 
         if (points !== null)
         {
@@ -430,16 +430,18 @@
       document.addEventListener("keydown", listenForFocusHotkey);
     }
 
-    $(document).ready(addGradeUI);
+    {% if not viewing_prev_grade %}
+      $(document).ready(addGradeUI);
+    {% endif %}
 
     {% if page_data.next_ordinal < flow_session.page_count %}
-      var next_page_url = "{% url "relate-grade_flow_page" course.identifier flow_session.id page_data.next_ordinal %}";
+      var next_page_url = "{% url "relate-grade_flow_page" course.identifier flow_session.id page_data.next_ordinal %}?stats_only_participants={{ request.GET.stats_only_participants|default:'1'|escapejs }}";
     {% else %}
       var next_page_url = null;
     {% endif %}
 
     {% if next_flow_session_id %}
-      var next_session_url = "{% url "relate-grade_flow_page" course.identifier next_flow_session_id page_data.page_ordinal %}";
+      var next_session_url = "{% url "relate-grade_flow_page" course.identifier next_flow_session_id page_data.page_ordinal %}?stats_only_participants={{ request.GET.stats_only_participants|default:'1'|escapejs }}";
     {% else %}
       var next_session_url = null;
     {% endif %}
@@ -456,6 +458,150 @@
       $("#submit-id-submit").click();
     }
 
+    let aiDraftActive = false;
+
+    async function draftAIGrade(event) {
+      event.preventDefault();
+      if (aiDraftActive)
+        return;
+
+      const button = event.currentTarget;
+      const form = button.form;
+      const editor = getFeedbackCodemirror();
+      const feedback = form.elements.namedItem("feedback_text");
+      const percent = form.elements.namedItem("grade_percent");
+      const points = form.elements.namedItem("grade_points");
+      const draftFlags = $(form).find(
+        '[name="released"], [name="notify"], [name="notify_instructor"], [name="may_reply"]');
+      if (((editor && rlCodemirror.anyEditorChanged())
+          || (!editor && feedback.value !== feedback.defaultValue)
+          || percent.value !== percent.defaultValue
+          || (points && points.value !== points.defaultValue)
+          || draftFlags.toArray().some(element => element.checked !== element.defaultChecked))
+          && !window.confirm("{% trans 'Replace unsaved grading changes with an AI draft?' %}"))
+        return;
+      const data = new FormData(form);
+      // CodeMirror may not have synchronized its backing textarea yet.
+      data.set("feedback_text", editor ? editor.state.doc.toString() : feedback.value);
+      data.set("draft_ai_grade", button.value || "1");
+      data.set("ai_draft_visit_id", "{{ ai_draft_visit_id|default_if_none:'' }}");
+      data.set("ai_draft_grade_id", "{{ ai_draft_grade_id|default_if_none:'' }}");
+
+      const controls = $(form).find("input, select, textarea, button");
+      const disabledStates = controls.toArray().map(element => element.disabled);
+      const wasInert = form.inert;
+      const controller = new AbortController();
+      let submitted = false;
+      let outcome = "";
+      const stopOnSubmit = () => {
+        submitted = true;
+        controller.abort();
+      };
+      const deadline = Date.now() + 15 * 60 * 1000;
+      const deadlineTimer = window.setTimeout(() => controller.abort(), 15 * 60 * 1000);
+      const ensureActive = () => {
+        if (controller.signal.aborted || Date.now() >= deadline)
+          throw new Error("{% trans 'Timed out waiting for the AI draft. Please try again.' %}");
+      };
+      const wait = milliseconds => new Promise((resolve, reject) => {
+        ensureActive();
+        const onAbort = () => {
+          window.clearTimeout(timer);
+          reject(new Error("{% trans 'Timed out waiting for the AI draft. Please try again.' %}"));
+        };
+        const timer = window.setTimeout(() => {
+          controller.signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, milliseconds);
+        controller.signal.addEventListener("abort", onAbort, {once: true});
+      });
+      const requestJSON = async (url, options = {}) => {
+        ensureActive();
+        const requestController = new AbortController();
+        const abortRequest = () => requestController.abort();
+        controller.signal.addEventListener("abort", abortRequest, {once: true});
+        const timer = window.setTimeout(abortRequest, 30000);
+        try {
+          const response = await fetch(url, {
+            ...options,
+            signal: requestController.signal,
+            credentials: "same-origin",
+            headers: {"Accept": "application/json"},
+          });
+          if (!response.ok) {
+            if (response.status === 409) {
+              const error = await response.json();
+              throw new Error(error.message);
+            }
+            throw new Error("{% trans 'AI draft request failed (HTTP status' %} " + response.status + ").");
+          }
+          return await response.json();
+        } finally {
+          window.clearTimeout(timer);
+          controller.signal.removeEventListener("abort", abortRequest);
+        }
+      };
+
+      aiDraftActive = true;
+      controls.prop("disabled", true);
+      // Also prevent edits through CodeMirror and canned-feedback links.
+      form.inert = true;
+      form.addEventListener("submit", stopOnSubmit, true);
+      bsUtils.showToast("{% trans 'Drafting AI grade. Page will reload when done.' %}",
+        "{% trans 'AI draft' %}", {autohide: false, spinner: true});
+      try {
+        // Do not retry enqueue: a lost response could otherwise create duplicate jobs.
+        const queued = await requestJSON(form.action, {method: "POST", body: data});
+        if (typeof queued.ticket !== "string" || !queued.ticket)
+          throw new Error("{% trans 'The AI draft request returned an invalid ticket.' %}");
+        const returnURL = new URL("{% url 'relate-ai_grade_draft_return' course.identifier %}", window.location.href);
+        returnURL.searchParams.set("ticket", queued.ticket);
+        let retryDelay = 5000;
+        while (true) {
+          await wait(5000);
+          let result;
+          try {
+            result = await requestJSON(returnURL, {cache: "no-store"});
+          } catch (error) {
+            ensureActive();
+            if (!(error instanceof TypeError) && error.name !== "AbortError")
+              throw error;
+            await wait(retryDelay);
+            retryDelay = Math.min(retryDelay * 2, 30000);
+            continue;
+          }
+          ensureActive();
+          retryDelay = 5000;
+          if (result.state === "pending")
+            continue;
+          if (result.state === "failed" || result.state === "unavailable")
+            throw new Error(result.message || "{% trans 'The AI draft is unavailable.' %}");
+          if (result.state !== "ready")
+            throw new Error("{% trans 'The AI draft returned an invalid response.' %}");
+          rlCodemirror.resetAnyEditorChanged();
+          window.location.reload();
+          break;
+        }
+      } catch (error) {
+        outcome = submitted
+          ? "{% trans 'AI draft cancelled because the grade was submitted.' %}"
+          : controller.signal.aborted || Date.now() >= deadline
+            ? "{% trans 'Timed out waiting for the AI draft. Please try again.' %}"
+            : error.message || "{% trans 'The AI draft request failed. Please try again.' %}";
+      } finally {
+        window.clearTimeout(deadlineTimer);
+        controller.abort();
+        form.removeEventListener("submit", stopOnSubmit, true);
+        controls.each((index, element) => { element.disabled = disabledStates[index]; });
+        form.inert = wasInert;
+        aiDraftActive = false;
+        if (outcome)
+          bsUtils.showToast(rlUtils.encodeEntities(String(outcome)), "{% trans 'AI draft' %}");
+        else
+          bsUtils.hideToast();
+      }
+    }
+
     function addSubmitNext()
     {
       if (next_page_url)
@@ -468,6 +614,8 @@
             " <button class='btn btn-outline-primary' id='save_next_session' type='button'>"
             + "{% trans "Submit and next session (Alt+S)" %} &raquo;"
             + "</button>");
+
+      $(".relate-ai-draft-button").click(draftAIGrade);
 
       $("#save_next_page").click(saveAndNextPage);
       $("#save_next_session").click(saveAndNextSession);
@@ -483,7 +631,9 @@
       }
     }
 
-    $(document).ready(addSubmitNext);
+    {% if not viewing_prev_grade %}
+      $(document).ready(addSubmitNext);
+    {% endif %}
   </script>
 
   {# }}} #}

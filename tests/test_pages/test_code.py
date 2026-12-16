@@ -26,6 +26,7 @@ THE SOFTWARE.
 from socket import error as socket_error
 from typing import TYPE_CHECKING, cast
 
+from django.core import mail
 from django.test import Client, RequestFactory, TestCase, override_settings
 
 from course.constants import MAX_EXTRA_CREDIT_FACTOR
@@ -39,7 +40,7 @@ from tests.base_test_mixins import (
 )
 from tests.constants import MESSAGE_ANSWER_SAVED_TEXT, PAGE_ERRORS
 from tests.test_sandbox import SingleCoursePageSandboxTestBaseMixin
-from tests.utils import LocmemBackendTestsMixin, mail, mock
+from tests.utils import mock
 
 from . import markdowns
 
@@ -214,8 +215,7 @@ class SingleCourseQuizPageCodeQuestionTest(
 
 
 class CodeQuestionTest(SingleCoursePageSandboxTestBaseMixin,
-                       SubprocessRunpyContainerMixin, LocmemBackendTestsMixin,
-                       TestCase):
+                       SubprocessRunpyContainerMixin, TestCase):
     def test_data_files_missing_random_question_data_file(self):
         file_name = "foo"
         markdown = (
@@ -449,6 +449,32 @@ class CodeQuestionTest(SingleCoursePageSandboxTestBaseMixin,
                                                                               None)
                     self.assertEqual(len(mail.outbox), 0)
 
+    def test_send_email_connection_failure_with_message_only_grading_error(self):
+        error_message = "Could not contact grading agent <localhost>"
+        mail_error = "mail connection failed"
+        with (
+                mock.patch(RUNCODE_WITH_RETRIES_PATH, autospec=True,
+                    return_value={"result": "uncaught_error",
+                                  "message": error_message}),
+                mock.patch("course.page.PageContext") as mock_page_context,
+                mock.patch("relate.utils.get_outbound_mail_connection",
+                    side_effect=RuntimeError(mail_error))):
+            mock_page_context.return_value.in_sandbox = False
+            mock_page_context.return_value.course = self.course
+            mock_page_context.return_value.commit_sha = b"1234"
+
+            resp = self.get_page_sandbox_submit_answer_response(
+                markdowns.CODE_MARKDOWN,
+                answer_data={"answer": ["c = 1 + 2\r"]})
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertResponseContextAnswerFeedbackCorrectnessEquals(resp, None)
+        self.assertResponseContextAnswerFeedbackContainsFeedback(resp, mail_error)
+        self.assertResponseContextAnswerFeedbackContainsFeedback(
+            resp, "<pre>Could not contact grading agent &lt;localhost&gt;</pre>",
+            html=True)
+        self.assertEqual(len(mail.outbox), 0)
+
     def assert_runpy_result_and_response(self, result_type, expected_msgs=None,
                                          not_expected_msgs=None,
                                          correctness=0, mail_count=0, in_html=False,
@@ -504,6 +530,14 @@ class CodeQuestionTest(SingleCoursePageSandboxTestBaseMixin,
             self.assert_runpy_result_and_response(
                 "unknown_error", None)
         self.assertIn("invalid run result: unknown_error", str(e.exception))
+
+    def test_message_in_feedback(self):
+        self.assert_runpy_result_and_response(
+            "uncaught_error",
+            "<pre>Could not contact grading agent &lt;localhost&gt;</pre>",
+            correctness=None,
+            in_html=True,
+            message="Could not contact grading agent <localhost>")
 
     def test_traceback_in_feedback(self):
         self.assert_runpy_result_and_response(
@@ -973,6 +1007,7 @@ class CodeQuestionWithHumanTextFeedbackSpecialCase(
         grade_data.setdefault("grade_percent", None)
         grade_data.setdefault("released", True)
         grade_data.setdefault("feedback_text", "")
+        grade_data.setdefault("notes", "")
         page_data = fpctx.page_data
         return page.grade(
             page_context=page_context,

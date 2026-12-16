@@ -105,7 +105,7 @@ if TYPE_CHECKING:
         PageBehavior,
         PageData,
     )
-    from course.repo import Repo_ish, RevisionID_ish
+    from course.repo import Repo, RevisionID_ish
     from course.utils import CoursePageContext
 
 # }}}
@@ -115,7 +115,7 @@ if TYPE_CHECKING:
 
 @retry_transaction_decorator(serializable=True)
 def _adjust_flow_session_page_data_inner(
-            repo: Repo_ish,
+            repo: Repo,
             flow_session: FlowSession,
             flow_desc: FlowDesc,
             commit_sha: RevisionID_ish) -> int:
@@ -286,7 +286,7 @@ def _adjust_flow_session_page_data_inner(
 
 
 def adjust_flow_session_page_data(
-        repo: Repo_ish,
+        repo: Repo,
         flow_session: FlowSession,
         flow_desc: FlowDesc | None = None,
         respect_preview: bool = True) -> None:
@@ -324,7 +324,6 @@ def adjust_flow_session_page_data(
 # {{{ grade page visit
 
 def grade_page_visit(visit: FlowPageVisit,
-        visit_grade_model: type = FlowPageVisitGrade,
         grade_data: Any = None, respect_preview: bool = True) -> None:
     if not visit.is_submitted_answer:
         raise RuntimeError(_("cannot grade ungraded answer"))
@@ -335,7 +334,7 @@ def grade_page_visit(visit: FlowPageVisit,
 
     most_recent_grade: FlowPageVisitGrade | None = visit.get_most_recent_grade()
     if most_recent_grade is not None and grade_data is None:
-        grade_data = most_recent_grade.grade_data
+        grade_data = cast("GradeData", most_recent_grade.grade_data)
 
     from course.content import (
         get_course_commit_sha,
@@ -367,25 +366,9 @@ def grade_page_visit(visit: FlowPageVisit,
                 commit_sha=course_commit_sha,
                 flow_session=flow_session)
 
-        with c_utils.LanguageOverride(course=course):
-            answer_feedback = page.grade(
-                    grading_page_context, visit.page_data.data,
-                    visit.answer, grade_data=grade_data)
-
-        grade = visit_grade_model()
-        grade.visit = visit
-        grade.grade_data = grade_data
-        grade.max_points = page.max_points(visit.page_data)
-        grade.graded_at_git_commit_sha = serialize_revision(course_commit_sha)
-
-        bulk_feedback_json = None
-        if answer_feedback is not None:
-            grade.correctness = answer_feedback.correctness
-            grade.feedback, bulk_feedback_json = answer_feedback.as_json()
-
-        grade.save()
-
-        update_bulk_feedback(page_data, grade, bulk_feedback_json)
+        from course.grade_storage import persist_grade
+        persist_grade(
+                visit, page, grading_page_context, cast("GradeData", grade_data))
 
 # }}}
 
@@ -393,7 +376,7 @@ def grade_page_visit(visit: FlowPageVisit,
 # {{{ start flow
 
 def start_flow(
-            repo: Repo_ish,
+            repo: Repo,
             course: Course,
             participation: Participation | None,
             user: Any,
@@ -437,6 +420,7 @@ def start_flow(
     identifier = flow_desc.rules.grade_identifier
 
     if identifier is not None:
+        assert flow_desc.rules.grade_aggregation_strategy is not None
         from course.models import get_flow_grading_opportunity
         get_flow_grading_opportunity(
                 course, flow_id, flow_desc,
@@ -1110,6 +1094,7 @@ def grade_flow_session(
     if (grading_mode.grade_identifier
             and grading_mode.generates_grade
             and flow_session.participation is not None):
+        assert grading_mode.grade_aggregation_strategy is not None
         from course.models import get_flow_grading_opportunity
         gopp = get_flow_grading_opportunity(
                 flow_session.course, flow_session.flow_id, fctx.flow_desc,
@@ -1212,7 +1197,7 @@ def reopen_session(
 
 
 def finish_flow_session_standalone(
-        repo: Repo_ish,
+        repo: Repo,
         course: Course,
         session: FlowSession,
         force_regrade: bool = False,
@@ -1269,7 +1254,7 @@ def expire_flow_session_standalone(
 
 
 def regrade_session(
-        repo: Repo_ish,
+        repo: Repo,
         course: Course,
         session: FlowSession,
         ) -> None:
@@ -1306,7 +1291,7 @@ def regrade_session(
 
 
 def recalculate_session_grade(
-        repo: Repo_ish, course: Course, session: FlowSession) -> None:
+        repo: Repo, course: Course, session: FlowSession) -> None:
     """Only redoes the final grade determination without regrading
     individual pages.
     """
@@ -1563,6 +1548,21 @@ def view_resume_flow(
 
 # {{{ view: flow page
 
+def is_my_session(pctx: CoursePageContext, flow_session: FlowSession) -> bool:
+    """Check ownership; callers must separately enforce the session's course."""
+    return (
+        (pctx.participation is not None
+         and pctx.participation == flow_session.participation)
+        or (
+            # anonymous by participation
+            flow_session.participation is None
+            and (
+                # We don't know whose (legacy)
+                # Truly anonymous sessions belong to everyone.
+                flow_session.user is None
+                or pctx.request.user == flow_session.user)))
+
+
 def get_and_check_flow_session(
         pctx: CoursePageContext, flow_session_id: int) -> FlowSession:
     try:
@@ -1575,16 +1575,7 @@ def get_and_check_flow_session(
     if flow_session.course.pk != pctx.course.pk:
         raise http.Http404()
 
-    my_session = (
-            pctx.participation == flow_session.participation
-            or (
-                # anonymous by participation
-                flow_session.participation is None
-                and (
-                    # We don't know whose (legacy)
-                    # Truly anonymous sessions belong to everyone.
-                    flow_session.user is None
-                    or pctx.request.user == flow_session.user)))
+    my_session = is_my_session(pctx, flow_session)
 
     if not my_session:
         my_perms = pctx.permissions()
@@ -2526,9 +2517,10 @@ def update_page_bookmark_state(
     if pctx.request.method != "POST":
         raise SuspiciousOperation(_("only POST allowed"))
 
-    flow_session = get_object_or_404(FlowSession, id=int(flow_session_id))
+    flow_session = get_object_or_404(FlowSession,
+            id=int(flow_session_id), course=pctx.course)
 
-    if flow_session.participation != pctx.participation:
+    if not is_my_session(pctx, flow_session):
         raise PermissionDenied(
                 _("may only change your own flow sessions"))
 
@@ -2560,9 +2552,10 @@ def update_expiration_mode(
 
     login_exam_ticket = get_login_exam_ticket(pctx.request)
 
-    flow_session = get_object_or_404(FlowSession, id=flow_session_id)
+    flow_session = get_object_or_404(FlowSession,
+            id=flow_session_id, course=pctx.course)
 
-    if flow_session.participation != pctx.participation:
+    if not is_my_session(pctx, flow_session):
         raise PermissionDenied(
                 _("may only change your own flow sessions"))
     if not flow_session.in_progress:

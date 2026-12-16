@@ -27,9 +27,11 @@ THE SOFTWARE.
 import datetime
 from abc import ABC
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
+from time import sleep as _sleep
 from typing import (
     TYPE_CHECKING,
     Any,
+    Generic,
     ParamSpec,
     TypeVar,
 )
@@ -46,7 +48,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
     from pathlib import Path
 
-    from django.contrib.auth.models import AbstractUser, AnonymousUser
+    from django.contrib.auth.base_user import AbstractBaseUser
+    from django.contrib.auth.models import AnonymousUser
+    from django.db.models import Model
+    from django_stubs_ext import StrPromise
 
     from accounts.models import User
 
@@ -54,6 +59,7 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 ResultT = TypeVar("ResultT")
 P = ParamSpec("P")
+ModelT = TypeVar("ModelT", bound="Model")
 
 
 class RelateHttpRequest(HttpRequest, ABC):
@@ -64,11 +70,12 @@ class RelateHttpRequest(HttpRequest, ABC):
 
     # added by ExamLockdownMiddleware
     relate_exam_lockdown: bool
+    relate_exam_lockdown_course_id: int | None
 
     relate_impersonate_original_user: User
 
 
-def is_authed(user: AbstractUser | AnonymousUser | User) -> TypeIs[User]:
+def is_authed(user: AbstractBaseUser | AnonymousUser) -> TypeIs[User]:
     return user.is_authenticated
 
 
@@ -78,8 +85,8 @@ def not_none(obj: T | None) -> T:
     return obj
 
 
-def string_concat(*strings: Any) -> str:
-    return format_lazy("{}" * len(strings), *strings)  # type: ignore[return-value]
+def string_concat(*strings: Any) -> StrPromise:
+    return format_lazy("{}" * len(strings), *strings)
 
 
 class StyledFormBase(forms.Form):
@@ -107,7 +114,15 @@ class StyledForm(StyledFormBase):
         self.helper.field_class = "col-lg-8"
 
 
-class StyledModelForm(forms.ModelForm):
+# CLI tools import this module without loading settings' django-stubs monkeypatch.
+if TYPE_CHECKING:
+    _ModelFormBase = forms.ModelForm
+else:
+    class _ModelFormBase(forms.ModelForm, Generic[ModelT]):
+        pass
+
+
+class StyledModelForm(_ModelFormBase[ModelT]):
     def __init__(self, *args, **kwargs) -> None:
 
         from crispy_forms.helper import FormHelper
@@ -276,8 +291,7 @@ def _retry_transaction(
                 raise
 
         from random import uniform
-        from time import sleep
-        sleep(uniform(0.05, 0.2))
+        _sleep(uniform(0.05, 0.2))
 
 
 class retry_transaction_decorator:  # ruff:ignore[invalid-class-name]
@@ -328,29 +342,16 @@ if 0:
 # }}}
 
 
-# {{{ Allow multiple email connections
-# https://gist.github.com/niran/840999
+# {{{ Purpose-specific mailers
 
-def get_outbound_mail_connection(label: str | None = None, **kwargs: Any) -> Any:
+def get_outbound_mail_connection(label: str | None = None) -> Any:
+    """Select a purpose-specific mailer, falling back to the default."""
     from django.conf import settings
-    if label is None:
-        label = getattr(settings, "EMAIL_CONNECTION_DEFAULT", None)
-
-    try:
-        connections = settings.EMAIL_CONNECTIONS  # type: ignore[misc]
-        options = connections[label]
-    except (KeyError, AttributeError):
-        # Neither EMAIL_CONNECTIONS nor
-        # EMAIL_CONNECTION_DEFAULT in
-        # settings fail silently and fall
-        # back to django's built-in
-        # get_connection.
-        options = {}
-
-    options.update(kwargs)
-
     from django.core import mail
-    return mail.get_connection(**options)
+
+    # django-types does not yet expose Django's mailers API.
+    mailers = getattr(mail, "mailers")  # ruff:ignore[get-attr-with-constant]
+    return mailers[label if label in settings.MAILERS else "default"]
 
 # }}}
 

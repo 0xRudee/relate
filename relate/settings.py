@@ -42,7 +42,7 @@ if not os.path.isfile(_local_settings_file):
 local_settings_module_name, ext = (
     os.path.splitext(os.path.split(_local_settings_file)[-1]))
 assert ext == ".py"
-exec(f"import {local_settings_module_name} as local_settings_module")  # ruff:ignore[exec-builtin]
+exec(f"import {local_settings_module_name} as local_settings_module")
 
 local_settings = local_settings_module.__dict__  # type: ignore  # ruff:ignore[undefined-name]
 
@@ -321,6 +321,9 @@ CELERY_TASK_SERIALIZER = "json"
 # https://github.com/celery/django-celery-results/issues/50
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_TRACK_STARTED = True
+
+# So that tracebacks can be shown in task progress
+CELERY_RESULT_EXTENDED = True
 
 if "CELERY_RESULT_BACKEND" not in globals():
     if (

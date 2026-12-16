@@ -47,7 +47,7 @@ from django.contrib.auth import (
     logout as auth_logout,
 )
 from django.contrib.auth.decorators import login_required, user_passes_test
-from django.contrib.auth.forms import AuthenticationForm as AuthenticationFormBase
+from django.contrib.auth.forms import AuthenticationForm
 from django.contrib.auth.validators import ASCIIUsernameValidator
 from django.core.exceptions import (
     MultipleObjectsReturned,
@@ -95,6 +95,12 @@ if TYPE_CHECKING:
     import datetime
 
     from django.db.models import query
+    from social_core.backends.base import BaseAuth
+
+    # django-types makes this generic, while django-stubs does not.
+    AuthenticationFormBase = AuthenticationForm[User]  # type: ignore[type-arg]
+else:
+    AuthenticationFormBase = AuthenticationForm
 
 
 # {{{ impersonation
@@ -228,7 +234,7 @@ def impersonate(request: http.HttpRequest) -> http.HttpResponse:
     if not is_authed(request.user):
         raise PermissionDenied()
 
-    impersonable_user_qset = get_impersonable_user_qset(cast("User", request.user))
+    impersonable_user_qset = get_impersonable_user_qset(request.user)
     if not impersonable_user_qset.count():
         raise PermissionDenied()
 
@@ -453,7 +459,7 @@ def sign_in_by_user_pw(request, redirect_field_name=REDIRECT_FIELD_NAME):
     return TemplateResponse(request, "course/login.html", context)
 
 
-class SignUpForm(StyledModelForm):
+class SignUpForm(StyledModelForm[User]):
     username = forms.CharField(required=True, max_length=30,
             label=_("Username"),
             validators=[ASCIIUsernameValidator()])
@@ -902,7 +908,7 @@ def is_inst_id_editable_before_validation() -> bool:
         settings, "RELATE_EDITABLE_INST_ID_BEFORE_VERIFICATION", True)
 
 
-class UserForm(StyledModelForm):
+class UserForm(StyledModelForm[User]):
     institutional_id_confirm = forms.CharField(
             max_length=100,
             label=_("Institutional ID Confirmation"),
@@ -1127,7 +1133,9 @@ def social_set_user_email_verified(backend, details, user=None, *args, **kwargs)
     # continue the social auth pipeline
 
 
-def social_auth_check_domain_against_blacklist(backend, details, *args, **kwargs):
+def social_auth_check_domain_against_blacklist(
+        backend: BaseAuth[http.HttpResponse], details: dict[str, str],
+        *_args: Any, **_kwargs: Any):
     email = details.get("email")
 
     domain_blacklist = getattr(
@@ -1135,8 +1143,9 @@ def social_auth_check_domain_against_blacklist(backend, details, *args, **kwargs
     if domain_blacklist and email:
         domain = email.split("@", 1)[1]
         if domain in domain_blacklist:
-            from social_core.exceptions import SocialAuthBaseException
-            raise SocialAuthBaseException(domain_blacklist[domain])
+            from social_core.exceptions import AuthPolicyError
+            raise AuthPolicyError(
+                    backend, domain_blacklist[domain], stage="pipeline")
 
     # continue the social auth pipeline
 
@@ -1254,11 +1263,10 @@ class APIBearerTokenBackend:
 
         return token.user
 
-    def get_user(self, user_id):
-        try:
-            return get_user_model().objects.get(pk=user_id)
-        except get_user_model().DoesNotExist:
-            return None
+    def get_user(self, _user_id: int) -> None:
+        # API tokens must be supplied and validated on every request. In particular,
+        # do not restore unrestricted sessions created by older versions of RELATE.
+        return None
 
 
 class APIContext:
@@ -1365,7 +1373,7 @@ def auth_course_with_token(
         if token is None:
             raise PermissionDenied("invalid authentication token")
 
-        from django.contrib.auth import authenticate, login
+        from django.contrib.auth import authenticate
         user = authenticate(request, **auth_data_dict)
 
         assert user is not None
@@ -1373,8 +1381,8 @@ def auth_course_with_token(
         if method == "Basic" and match.group("username") != user.username:
             raise PermissionDenied("invalid authentication token")
 
-        login(request, user)
-
+        # Keep token authentication local to APIContext. Logging this user in would
+        # turn a course/role-scoped credential into an unrestricted account session.
         response = func(
                 APIContext(request, token),
                 course_identifier, *args, **kwargs)
@@ -1424,7 +1432,7 @@ def with_course_api_auth(method: str) -> Any:
 
 # {{{ manage API auth tokens
 
-class AuthenticationTokenForm(StyledModelForm):
+class AuthenticationTokenForm(StyledModelForm[AuthenticationToken]):
     class Meta:
         model = AuthenticationToken
         fields = (

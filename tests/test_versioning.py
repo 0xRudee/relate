@@ -35,7 +35,7 @@ from course import versioning
 from course.constants import ParticipationPermission as PPerm
 from course.models import Course
 from course.paramiko_vendor import ParamikoSSHVendor
-from course.repo import python_repo_class
+from course.repo import GitRepo, python_repo_class
 from course.validation import ValidationWarning
 from relate.utils import force_remove_path
 from tests import factories
@@ -45,11 +45,16 @@ from tests.base_test_mixins import (
     MockAddMessageMixing,
     SingleCourseTestMixin,
 )
+from tests.sample_repo import get_sample_git_repo
 from tests.utils import make_pyclass_course, mock, suppress_stdout_decorator
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
     from django.contrib.auth.models import User
+    from dulwich.objects import ObjectID
 
 
 TEST_PRIVATE_KEY = """\
@@ -99,10 +104,31 @@ class VersioningTestMixin(CoursesTestMixinBase, MockAddMessageMixing):
         self.addCleanup(self.force_remove_all_course_dir)
 
     def get_set_up_new_course_form_data(self):
-        return deepcopy(SINGLE_COURSE_SETUP_LIST[0]["course"])
+        data = deepcopy(SINGLE_COURSE_SETUP_LIST[0]["course"])
+        assert isinstance(data, dict)
+        data["git_source"] = get_sample_git_repo().as_uri()
+        return data
 
 
 class CourseCreationTest(VersioningTestMixin, TestCase):
+    def test_set_up_new_course_local_git(self):
+        data = self.get_set_up_new_course_form_data()
+        resp = self.post_create_course(data)
+        self.assertEqual(resp.status_code, 302)
+        course = Course.objects.get()
+        self.assertEqual(course.git_source, get_sample_git_repo().as_uri())
+        self.assertTrue(course.active_git_commit_sha)
+
+    @pytest.mark.network
+    def test_set_up_new_course_github(self):
+        data = self.get_set_up_new_course_form_data()
+        data["git_source"] = "https://github.com/inducer/relate-sample.git"
+        resp = self.post_create_course(data)
+        self.assertEqual(resp.status_code, 302)
+        course = Course.objects.get()
+        self.assertEqual(course.git_source, data["git_source"])
+        self.assertTrue(course.active_git_commit_sha)
+
     def test_get_set_up_new_course_view(self):
         with self.temporarily_switch_to_user(self.instructor):
             resp = self.client.get(self.get_set_up_new_course_url(),
@@ -114,14 +140,14 @@ class CourseCreationTest(VersioningTestMixin, TestCase):
             resp = self.get_set_up_new_course()
             self.assertTrue(resp.status_code, 403)
 
-            data = SINGLE_COURSE_SETUP_LIST[0]["course"]
+            data = self.get_set_up_new_course_form_data()
             resp = self.post_create_course(data, raise_error=False,
                                            login_superuser=False)
             self.assertTrue(resp.status_code, 403)
             self.assertEqual(Course.objects.count(), 0)
 
     def test_post_set_up_new_course_form_not_valid(self):
-        data = SINGLE_COURSE_SETUP_LIST[0]["course"].copy()
+        data = self.get_set_up_new_course_form_data()
         del data["identifier"]
         resp = self.post_create_course(data, raise_error=False)
         self.assertTrue(resp.status_code, 200)
@@ -161,9 +187,9 @@ class CourseCreationTest(VersioningTestMixin, TestCase):
         resp = self.get_set_up_new_course()
         self.assertTrue(resp.status_code, 403)
 
-        data = SINGLE_COURSE_SETUP_LIST[0]["course"]
+        data = self.get_set_up_new_course_form_data()
 
-        with mock.patch("course.versioning.Repo.init") as mock_repo_innit:
+        with mock.patch("course.versioning.DulwichRepo.init") as mock_repo_innit:
             mock_repo_innit.side_effect = RuntimeError("Repo init error")
             resp = self.post_create_course(data, raise_error=False)
             self.assertTrue(resp.status_code, 200)
@@ -182,10 +208,10 @@ class CourseCreationTest(VersioningTestMixin, TestCase):
             force_remove_path(path)
             raise OSError("my os error")
 
-        data = SINGLE_COURSE_SETUP_LIST[0]["course"]
+        data = self.get_set_up_new_course_form_data()
 
         with mock.patch(
-                "dulwich.client.GitClient.fetch"
+                "dulwich.client.LocalGitClient.fetch"
         ) as mock_fetch, mock.patch(
                 "relate.utils.force_remove_path"
         )as mock_force_remove_path:
@@ -207,7 +233,7 @@ class CourseCreationTest(VersioningTestMixin, TestCase):
         data = self.get_set_up_new_course_form_data()
         request = self.rf.post(self.get_set_up_new_course_url(), data=data)
         request.user = self.instructor
-        with mock.patch("dulwich.client.GitClient.fetch",
+        with mock.patch("dulwich.client.LocalGitClient.fetch",
                         return_value=FetchPackResult(
                             refs={},
                             symrefs={},
@@ -244,6 +270,7 @@ class ParamikoSSHVendorTest(TestCase):
         assert isinstance(ssh_vendor, ParamikoSSHVendor)
         return ssh_vendor
 
+    @pytest.mark.network
     def test_invalid(self):
         ssh_vendor = self.make_ssh_vendor()
 
@@ -1005,6 +1032,16 @@ class RunCourseUpdateCommandTest(MockAddMessageMixing, unittest.TestCase):
                     self.course.active_git_commit_sha, expected_course_sha)
 
 
+class LocalGitSingleCourseTestMixin(SingleCourseTestMixin):
+    @classmethod
+    def setUpTestData(cls):
+        cls.courses_setup_list = deepcopy(SINGLE_COURSE_SETUP_LIST)
+        course_data = cls.courses_setup_list[0]["course"]
+        assert isinstance(course_data, dict)
+        course_data["git_source"] = get_sample_git_repo().as_uri()
+        super().setUpTestData()
+
+
 class VersioningRepoMixin:
     @classmethod
     def setUpTestData(cls):
@@ -1015,10 +1052,10 @@ class VersioningRepoMixin:
 
         from course.utils import CoursePageContext
         pctx = CoursePageContext(request, cls.course.identifier)
-        cls.repo = pctx.repo
+        cls.repo = pctx.repo.get_git_repo()
 
 
-class GitUpdateFormTest(VersioningRepoMixin, SingleCourseTestMixin, TestCase):
+class GitUpdateFormTest(VersioningRepoMixin, LocalGitSingleCourseTestMixin, TestCase):
 
     # Todo: test inner format_commit
     def test_may_not_update(self):
@@ -1068,21 +1105,19 @@ class GitUpdateFormTest(VersioningRepoMixin, SingleCourseTestMixin, TestCase):
         self.assertIn("end_preview", submit_input_names)
 
 
-class GetCommitMessageAsHtmlTest(VersioningRepoMixin, SingleCourseTestMixin,
+class GetCommitMessageAsHtmlTest(VersioningRepoMixin, LocalGitSingleCourseTestMixin,
                                  TestCase):
     # test versioning._get_commit_message_as_html
     def test_result_text(self):
-        commit_sha = "593a1cdcecc6f4759fd5cadaacec0ba9dd0715a7"
-        expected_msg = ("Added an optional_page, another "
-                        "PythonCodeQuestionWithHumanTextFeedback page.")
+        commit_sha = self.course.active_git_commit_sha
+        expected_msg = self.repo[commit_sha.encode()].message.decode().strip()
         self.assertEqual(
             versioning._get_commit_message_as_html(self.repo, commit_sha),
             expected_msg)
 
     def test_result_byte(self):
-        commit_sha = b"593a1cdcecc6f4759fd5cadaacec0ba9dd0715a7"
-        expected_msg = ("Added an optional_page, another "
-                        "PythonCodeQuestionWithHumanTextFeedback page.")
+        commit_sha = self.course.active_git_commit_sha.encode()
+        expected_msg = self.repo[commit_sha].message.decode().strip()
         self.assertEqual(
             versioning._get_commit_message_as_html(self.repo, commit_sha),
             expected_msg)
@@ -1124,7 +1159,7 @@ class GetCommitMessageAsHtmlTest(VersioningRepoMixin, SingleCourseTestMixin,
             expected_msg)
 
 
-class UpdateCourseTest(SingleCourseTestMixin, MockAddMessageMixing, TestCase):
+class UpdateCourseTest(LocalGitSingleCourseTestMixin, MockAddMessageMixing, TestCase):
     def test_no_permission(self):
         with self.temporarily_switch_to_user(self.student_participation.user):
             resp = self.client.get(self.get_update_course_url())
@@ -1231,7 +1266,7 @@ class UpdateCourseTest(SingleCourseTestMixin, MockAddMessageMixing, TestCase):
 
 # {{{ UpdateCourseFromBranchTest
 
-class UpdateCourseFromBranchTest(SingleCourseTestMixin, MockAddMessageMixing,
+class UpdateCourseFromBranchTest(LocalGitSingleCourseTestMixin, MockAddMessageMixing,
                                   TestCase):
 
     default_branch_name = "main"
@@ -1279,7 +1314,7 @@ class UpdateCourseFromBranchTest(SingleCourseTestMixin, MockAddMessageMixing,
         request.user = self.instructor_participation.user
         with CoursePageContext(request, self.course.identifier) as pctx:
             repo = pctx.repo
-            refs = repo.get_refs()
+            refs = repo.get_git_repo().get_refs()
         # Check that some refs exist (from the test course setup)
         self.assertGreater(len(refs), 0)
 
@@ -1321,12 +1356,7 @@ class UpdateCourseFromBranchTest(SingleCourseTestMixin, MockAddMessageMixing,
         request = rf.get(self.get_branch_preview_url())
         request.user = self.instructor_participation.user
         with CoursePageContext(request, self.course.identifier) as pctx:
-            from course.repo import SubdirRepoWrapper
-            repo = pctx.repo
-            if isinstance(repo, SubdirRepoWrapper):
-                real_repo = repo.repo
-            else:
-                real_repo = repo
+            real_repo = pctx.repo.get_git_repo()
             head_sha = real_repo.head()
             branch_ref = b"refs/remotes/origin/" + self.default_branch_name.encode()
             real_repo[branch_ref] = head_sha
@@ -1352,12 +1382,7 @@ class UpdateCourseFromBranchTest(SingleCourseTestMixin, MockAddMessageMixing,
         request = rf.get(self.get_branch_preview_url())
         request.user = self.instructor_participation.user
         with CoursePageContext(request, self.course.identifier) as pctx:
-            from course.repo import SubdirRepoWrapper
-            repo = pctx.repo
-            if isinstance(repo, SubdirRepoWrapper):
-                real_repo = repo.repo
-            else:
-                real_repo = repo
+            real_repo = pctx.repo.get_git_repo()
             head_sha = real_repo.head()
             branch_ref = b"refs/remotes/origin/" + self.default_branch_name.encode()
             real_repo[branch_ref] = head_sha
@@ -1387,12 +1412,7 @@ class UpdateCourseFromBranchTest(SingleCourseTestMixin, MockAddMessageMixing,
         request = rf.get(self.get_branch_preview_url())
         request.user = self.instructor_participation.user
         with CoursePageContext(request, self.course.identifier) as pctx:
-            from course.repo import SubdirRepoWrapper
-            repo = pctx.repo
-            if isinstance(repo, SubdirRepoWrapper):
-                real_repo = repo.repo
-            else:
-                real_repo = repo
+            real_repo = pctx.repo.get_git_repo()
             head_sha = real_repo.head()
             branch_ref = b"refs/remotes/origin/" + self.default_branch_name.encode()
             real_repo[branch_ref] = head_sha
@@ -1431,12 +1451,7 @@ class UpdateCourseFromBranchTest(SingleCourseTestMixin, MockAddMessageMixing,
         request = rf.get(self.get_branch_preview_url())
         request.user = self.instructor_participation.user
         with CoursePageContext(request, self.course.identifier) as pctx:
-            from course.repo import SubdirRepoWrapper
-            repo = pctx.repo
-            if isinstance(repo, SubdirRepoWrapper):
-                real_repo = repo.repo
-            else:
-                real_repo = repo
+            real_repo = pctx.repo.get_git_repo()
             head_sha = real_repo.head()
 
         mock_client = mock.MagicMock()
@@ -1465,7 +1480,71 @@ class UpdateCourseFromBranchTest(SingleCourseTestMixin, MockAddMessageMixing,
         self.assertEqual(resp.status_code, 200)
 
 
-class GetModifiedFlowIdsTest(SingleCourseTestMixin, TestCase):
+@pytest.fixture
+def flow_fingerprint_repo(tmp_path: Path) -> Iterator[GitRepo]:
+    from dulwich.repo import Repo as DulwichRepo
+
+    with GitRepo(DulwichRepo.init_bare(tmp_path)) as repo:
+        yield repo
+
+
+def _make_flow_entry_commit(
+        repo: GitRepo, entry_data: bytes, entry_mode: int) -> ObjectID:
+    from dulwich.objects import Blob, Commit, Tree
+
+    git_repo = repo.get_git_repo()
+    entry_blob = Blob.from_string(entry_data)
+    git_repo.object_store.add_object(entry_blob)
+    entry_oid = entry_blob.id
+    if entry_mode == 0o040000:
+        directory = Tree()
+        directory.add(b"child.txt", 0o100644, entry_blob.id)
+        git_repo.object_store.add_object(directory)
+        entry_oid = directory.id
+
+    flows = Tree()
+    flows.add(b"flow.yml", entry_mode, entry_oid)
+    target = Blob.from_string(b"same resolved content")
+    root = Tree()
+    root.add(b"flows", 0o040000, flows.id)
+    root.add(b"target-a.txt", 0o100644, target.id)
+    root.add(b"target-b.txt", 0o100644, target.id)
+    commit = Commit()
+    commit.tree = root.id
+    commit.author = commit.committer = b"Test <test@example.com>"
+    commit.author_time = commit.commit_time = 0
+    commit.author_timezone = commit.commit_timezone = 0
+    commit.message = b"Flow entry fingerprint regression"
+    for obj in [flows, target, root, commit]:
+        git_repo.object_store.add_object(obj)
+    return commit.id
+
+
+def test_modified_flow_ids_detects_symlink_target_change(
+        flow_fingerprint_repo: GitRepo):
+    repo = flow_fingerprint_repo
+    old_sha = _make_flow_entry_commit(repo, b"../target-a.txt", 0o120000)
+    new_sha = _make_flow_entry_commit(repo, b"../target-b.txt", 0o120000)
+
+    assert (repo.get_blob("flows/flow.yml", old_sha).data
+            == repo.get_blob("flows/flow.yml", new_sha).data)
+    assert versioning.get_modified_flow_ids(repo, old_sha, new_sha) == ["flow"]
+
+
+@pytest.mark.parametrize("entry_mode", [0o120000, 0o040000],
+                         ids=["dangling-symlink", "directory"])
+def test_modified_flow_ids_compares_non_blob_entries(
+        flow_fingerprint_repo: GitRepo, entry_mode: int):
+    repo = flow_fingerprint_repo
+    old_sha = _make_flow_entry_commit(repo, b"missing-a", entry_mode)
+    new_sha = _make_flow_entry_commit(repo, b"missing-b", entry_mode)
+
+    assert set(versioning.get_flow_entry_map(repo, old_sha)) == {"flow"}
+    assert versioning.get_modified_flow_ids(repo, old_sha, old_sha) == []
+    assert versioning.get_modified_flow_ids(repo, old_sha, new_sha) == ["flow"]
+
+
+class GetModifiedFlowIdsTest(LocalGitSingleCourseTestMixin, TestCase):
 
     def test_same_commit_no_changes(self):
         from course.utils import CoursePageContext
@@ -1476,7 +1555,7 @@ class GetModifiedFlowIdsTest(SingleCourseTestMixin, TestCase):
         request.user = self.instructor_participation.user
         with CoursePageContext(request, self.course.identifier) as pctx:
             repo = pctx.repo
-            head_sha = repo.get_refs()[b"HEAD"]
+            head_sha = repo.get_git_repo().get_refs()[b"HEAD"]
             result = versioning.get_modified_flow_ids(repo, head_sha, head_sha)
         # Same commit → no modifications
         self.assertEqual(result, [])

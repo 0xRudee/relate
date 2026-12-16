@@ -50,6 +50,7 @@ from django.utils.translation import (
 )
 from django.views.decorators.cache import cache_control
 from django_select2.forms import Select2Widget
+from typing_extensions import override
 
 from course.auth import get_pre_impersonation_user
 from course.constants import (
@@ -99,9 +100,13 @@ from relate.utils import (
 # {{{ for mypy
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from django_stubs_ext import StrOrPromise
+
     from accounts.models import User
     from course.content import FlowDesc
-    from course.repo import RevisionID_ish
+    from course.repo import Repo, RevisionID_ish
 
 # }}}
 
@@ -256,29 +261,7 @@ def static_page(pctx: CoursePageContext, page_path: str) -> http.HttpResponse:
 # }}}
 
 
-# {{{ media
-
-def media_etag_func(
-            request: RelateHttpRequest,  # pyright: ignore[reportUnusedParameter]
-            course_identifier: str,
-            commit_sha: str,
-            media_path: str):
-    return f"{course_identifier}:{commit_sha}:{media_path}"
-
-
-@cache_control(max_age=3600*24*31)  # cache for a month
-@http_dec.condition(etag_func=media_etag_func)
-def get_media(
-            request: RelateHttpRequest,  # pyright: ignore[reportUnusedParameter]
-            course_identifier: str,
-            commit_sha: str,
-            media_path: str
-        ):
-    course = get_object_or_404(Course, identifier=course_identifier)
-
-    with get_course_repo(course) as repo:
-        return get_repo_file_response(
-            repo, "media/" + media_path, deserialize_revision(commit_sha))
+# {{{ repository files
 
 
 def repo_file_etag_func(
@@ -365,6 +348,8 @@ def get_repo_file_backend(
 
     # set access to public (or unenrolled), student, etc
     if request.relate_exam_lockdown:
+        if request.relate_exam_lockdown_course_id != course.pk:
+            raise PermissionDenied()
         access_kinds = ["in_exam"]
     else:
         from course.enrollment import get_participation_permissions
@@ -381,19 +366,34 @@ def get_repo_file_backend(
         if not is_repo_file_accessible_as(access_kinds, repo, commit_sha, path):
             raise PermissionDenied()
 
-        return get_repo_file_response(repo, path, commit_sha)
+        from course.repo import get_repo_blob
+
+        def authorize_target(target_path: str) -> None:
+            if not is_repo_file_accessible_as(
+                    access_kinds, repo, commit_sha, target_path):
+                raise PermissionDenied()
+
+        try:
+            blob = get_repo_blob(
+                repo, path, commit_sha, on_symlink_target=authorize_target)
+        except ObjectDoesNotExist:
+            raise http.Http404()
+
+        return get_repo_file_response(repo, path, commit_sha, data=blob.data)
 
 
 def get_repo_file_response(
-        repo: Any, path: str, commit_sha: RevisionID_ish
+        repo: Repo, path: str, commit_sha: RevisionID_ish,
+        *, data: bytes | None = None,
         ) -> http.HttpResponse:
 
     from course.repo import get_repo_blob_data_cached
 
-    try:
-        data = get_repo_blob_data_cached(repo, path, commit_sha)
-    except ObjectDoesNotExist:
-        raise http.Http404()
+    if data is None:
+        try:
+            data = get_repo_blob_data_cached(repo, path, commit_sha)
+        except ObjectDoesNotExist:
+            raise http.Http404()
 
     from mimetypes import guess_type
     content_type, __ = guess_type(path)
@@ -745,8 +745,9 @@ def test_flow(pctx: CoursePageContext):
 
 # {{{ flow access exceptions
 
-class ParticipationChoiceField(forms.ModelChoiceField):
-    def label_from_instance(self, obj):
+class ParticipationChoiceField(forms.ModelChoiceField[Participation]):
+    @override
+    def label_from_instance(self, obj: Participation) -> str:
         user = obj.user
         return (
                 f"{user.email} - {user.get_full_name()}")
@@ -826,8 +827,8 @@ def strify_session_for_exception(session: FlowSession) -> str:
 class CreateSessionForm(StyledForm):
     def __init__(
             self,
-            session_tag_choices: list[tuple[str, str]],
-            default_tag: str | None,
+            session_tag_choices: Sequence[tuple[StrOrPromise, StrOrPromise]],
+            default_tag: StrOrPromise | None,
             create_session_is_override: bool,
             *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -885,7 +886,8 @@ def grant_exception_stage_2(
 
     # {{{ get flow data
 
-    participation = get_object_or_404(Participation, id=participation_id)
+    participation = get_object_or_404(Participation,
+            id=participation_id, course=pctx.course)
 
     form_text = (
             string_concat(
@@ -1147,7 +1149,8 @@ def grant_exception_stage_3(
         raise PermissionDenied(_("may not grant exceptions"))
     assert pctx.request.user.is_authenticated
 
-    participation = get_object_or_404(Participation, id=participation_id)
+    participation = get_object_or_404(Participation,
+            id=participation_id, course=pctx.course)
 
     from course.content import get_flow_desc
     try:
@@ -1156,7 +1159,11 @@ def grant_exception_stage_3(
     except ObjectDoesNotExist:
         raise http.Http404()
 
-    session = FlowSession.objects.get(id=int(session_id))
+    session = get_object_or_404(FlowSession,
+            id=int(session_id),
+            course=pctx.course,
+            participation=participation,
+            flow_id=flow_id)
 
     now_datetime = get_now_or_fake_time(pctx.request)
     from course.utils import get_session_access_mode, get_session_grading_mode
@@ -1412,7 +1419,7 @@ def monitor_task(request: http.HttpRequest, task_id: str) -> http.HttpResponse:
 
 # {{{ edit course
 
-class EditCourseForm(StyledModelForm):
+class EditCourseForm(StyledModelForm[Course]):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["identifier"].disabled = True
@@ -1430,6 +1437,7 @@ class EditCourseForm(StyledModelForm):
         widgets = {
                 "start_date": HTML5DateInput(),
                 "end_date": HTML5DateInput(),
+                "ai_grading_api_key": forms.PasswordInput(render_value=True),
                 "force_lang": forms.Select(
                     choices=get_course_specific_language_choices()),
                 }

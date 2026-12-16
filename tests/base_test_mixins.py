@@ -32,10 +32,9 @@ import tempfile
 from collections import OrderedDict
 from copy import deepcopy
 from functools import partial
-from pathlib import Path
 from types import MethodType
+from typing import TYPE_CHECKING
 
-import pytest
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ImproperlyConfigured
@@ -61,16 +60,22 @@ from course.models import (
     Participation,
     ParticipationRole,
 )
-from course.repo import get_repo_blob
+from course.repo import NoRevisionNeeded, get_repo_blob
 from course.validation import ValidationContext
 from course.versioning import CourseRevisionCommand
 from tests.constants import (
     COMMIT_SHA_MAP,
-    FAKED_YAML_PATH,
     QUIZ_FLOW_ID,
     TEST_PAGE_TUPLE,
 )
+from tests.sample_repo import SAMPLE_SOURCE, get_revision_overlay
 from tests.utils import mock
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from course.repo import Repo, RevisionID_ish
 
 
 CORRECTNESS_ATOL = 1e-05
@@ -92,7 +97,7 @@ SINGLE_COURSE_SETUP_LIST = [
             "hidden": False,
             "listed": True,
             "accepts_enrollment": True,
-            "git_source": "https://github.com/inducer/relate-sample.git",
+            "git_source": SAMPLE_SOURCE,
             "course_file": "course.yml",
             "events_file": "events.yml",
             "enrollment_approval_required": False,
@@ -829,7 +834,7 @@ class CoursesTestMixinBase(SuperuserCreateMixin):
             if all_courses.count() != existing_course_count + 1:
                 error_string = None
                 # most probably the reason course creation form error
-                form_context = resp.context.__getitem__("form")
+                form_context = resp.context["form"]
                 assert form_context
                 error_list = []
                 if form_context.errors:
@@ -862,8 +867,17 @@ class CoursesTestMixinBase(SuperuserCreateMixin):
     @classmethod_with_client
     def create_course(cls, client, create_course_kwargs, *,  # ruff:ignore[invalid-first-argument-name-for-method]
             raise_error=True):
-        return cls.post_create_course(
-                        client, create_course_kwargs, raise_error=raise_error)
+        if create_course_kwargs["git_source"] != SAMPLE_SOURCE:
+            return cls.post_create_course(
+                client, create_course_kwargs, raise_error=raise_error)
+
+        from course.repo import PythonClassFakeRepo
+        from course.versioning import create_course
+        from tests.sample_repo import SampleCourse
+
+        course = Course(**create_course_kwargs)
+        create_course(PythonClassFakeRepo(SampleCourse), NoRevisionNeeded,
+                      course, cls.superuser)
 
     @classmethod
     def get_course_view_url(cls, view_name, course_identifier=None):
@@ -2530,73 +2544,51 @@ class MockAddMessageMixing:
 # {{{ SubprocessRunpyContainerMixin
 
 class SubprocessRunpyContainerMixin:
+    """Run trusted code-question tests in single-shot local subprocesses.
+
+    This bypasses the grading agent, not a security boundary: never use it to
+    execute untrusted submissions outside the test suite.
     """
-    This mixin is used to fake a runpy container, only needed when
-    the TestCase include test(s) for code questions
-    """
-
-    def __init_subclass__(cls, **kwargs: object) -> None:
-        super().__init_subclass__(**kwargs)
-        # All subclasses must not run concurrently in multiple pytest-xdist
-        # workers to avoid conflicts on the fixed port used by the faked
-        # runpy container. When running under xdist, only the first worker
-        # ("gw0") will execute these tests; other workers skip them.
-        worker = os.environ.get("PYTEST_XDIST_WORKER")
-        if worker is not None and worker != "gw0":
-            pytest.mark.skip(
-                reason=(
-                    "SubprocessRunpyContainerMixin tests are restricted to a "
-                    "single pytest-xdist worker to avoid port conflicts."
-                )
-            )(cls)
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-
-        python_executable = os.getenv("PY_EXE")
-
-        if not python_executable:
-            python_executable = sys.executable
-
-        import subprocess
-        args = [python_executable,
-                os.path.abspath(
-                    os.path.join(
-                        os.path.dirname(__file__), os.pardir,
-                        "docker-image-run-py", "runcode")),
-                ]
-        cls.faked_container_process = subprocess.Popen(
-            args,
-            # stdout=subprocess.DEVNULL,
-
-            # because runpy prints to stderr
-            # stderr=subprocess.DEVNULL
-        )
 
     def setUp(self):
         super().setUp()
-        self.faked_container_patch = mock.patch(
-            "course.page.code.SPAWN_CONTAINERS", False)
-        self.faked_container_patch.start()
-        self.addCleanup(self.faked_container_patch.stop)
 
-    @classmethod
-    def tearDownClass(cls):
-        super().tearDownClass()
+        import subprocess
 
-        from course.page.code import SPAWN_CONTAINERS
+        from course.page.code_run_backend import RunRequest, RunResponse
 
-        # Make sure SPAWN_CONTAINERS is reset to True
-        assert SPAWN_CONTAINERS
-        if sys.platform.startswith("win"):
-            # Without these lines, tests on Appveyor hanged when all tests
-            # finished.
-            # However, On nix platforms, these lines resulted in test
-            # failure when there were more than one TestCases which were using
-            # this mixin. So we don't kill the subprocess, and it won't bring
-            # bad side effects to remainder tests.
-            cls.faked_container_process.kill()
+        def request_run(
+            run_req: RunRequest, run_timeout: float, image: str | None = None
+        ) -> RunResponse:
+            del image
+            args = [
+                os.getenv("PY_EXE") or sys.executable,
+                os.path.abspath(os.path.join(
+                    os.path.dirname(__file__), os.pardir,
+                    "docker-image-run-py", "runcode")),
+            ]
+            try:
+                completed = subprocess.run(
+                    args,
+                    input=run_req.model_dump_json(),
+                    capture_output=True,
+                    text=True,
+                    timeout=run_timeout,
+                    check=True,
+                )
+            except subprocess.TimeoutExpired:
+                return RunResponse(result="timeout")
+            except subprocess.CalledProcessError as exc:
+                raise RuntimeError(
+                    f"Local grading subprocess failed: {exc.stderr}"
+                ) from exc
+            marker, response = completed.stdout.split("\n", 1)
+            assert marker == "RELATE-RUNCODE-READY"
+            return RunResponse.model_validate_json(response)
+
+        patch = mock.patch("relate.grading_client.request_run", side_effect=request_run)
+        patch.start()
+        self.addCleanup(patch.stop)
 
 # }}}
 
@@ -2793,21 +2785,14 @@ class HackRepoMixin:
     def setUpTestData(cls):
         super().setUpTestData()
 
-        class Blob:
-            def __init__(self, yaml_file_name):
-                data = (Path(FAKED_YAML_PATH) / yaml_file_name).read_bytes()
-                self.data = data
-
-        def get_repo_side_effect(repo, full_name, commit_sha):
-            commit_sha_path_maps = COMMIT_SHA_MAP.get(full_name)
-            if commit_sha_path_maps:
-                assert isinstance(commit_sha_path_maps, list)
-                for cs_map in commit_sha_path_maps:
-                    if commit_sha.decode() in cs_map:
-                        path = cs_map[commit_sha.decode()]["path"]
-                        return Blob(path)
-
-            return get_repo_blob(repo, full_name, repo[b"HEAD"].id)
+        def get_repo_side_effect(
+                repo: Repo, full_name: str, commit_sha: RevisionID_ish, *,
+                on_symlink_target: Callable[[str], None] | None = None):
+            if isinstance(commit_sha, bytes):
+                repo = get_revision_overlay(commit_sha)
+            return get_repo_blob(
+                repo, full_name, NoRevisionNeeded,
+                on_symlink_target=on_symlink_target)
 
         cls.batch_fake_get_repo_blob = mock.patch("course.repo.get_repo_blob")
         cls.mock_get_repo_blob = cls.batch_fake_get_repo_blob.start()

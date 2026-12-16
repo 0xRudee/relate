@@ -112,11 +112,18 @@ RELATE_BULK_STORAGE = FileSystemStorage(path.join(_BASEDIR, "bulk-storage"))
 
 # {{{ email
 
-EMAIL_HOST = "127.0.0.1"
-EMAIL_HOST_USER = ""
-EMAIL_HOST_PASSWORD = ""
-EMAIL_PORT = 25
-EMAIL_USE_TLS = False
+MAILERS = {
+    "default": {
+        "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+        "OPTIONS": {
+            "host": "127.0.0.1",
+            "username": "",
+            "password": "",
+            "port": 25,
+            "use_tls": False,
+        },
+    },
+}
 
 ROBOT_EMAIL_FROM = "Example Admin <admin@example.com>"
 RELATE_ADMIN_EMAIL_LOCALE = "en_US"
@@ -129,7 +136,7 @@ ADMINS = (
 
 # If your email service do not allow nonauthorized sender, uncomment the following
 # statement and change the configurations above accordingly, noticing that all
-# emails will be sent using the EMAIL_ settings above.
+# emails will be sent using the MAILERS settings above.
 # RELATE_EMAIL_SMTP_ALLOW_NONAUTHORIZED_SENDER = False
 
 # Advanced email settings if you want to configure multiple SMTPs for different
@@ -140,68 +147,86 @@ ADMINS = (
 RELATE_ENABLE_MULTIPLE_SMTP = False
 
 if RELATE_ENABLE_MULTIPLE_SMTP:
-    EMAIL_CONNECTIONS = {
+    # Purpose-specific mailers fall back to MAILERS['default'] when omitted.
+    MAILERS.update({
 
         # For automatic email sent by site.
         "robot": {
             # You can use your preferred email backend.
-            "backend": "djcelery_email.backends.CeleryEmailBackend",
-            "host": "smtp.gmail.com",
-            "username": "blah@blah.com",
-            "password": "password",
-            "port": 587,
-            "use_tls": True,
+            "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+            "OPTIONS": {
+                "host": "smtp.gmail.com",
+                "username": "blah@blah.com",
+                "password": "password",
+                "port": 587,
+                "use_tls": True,
+            },
         },
 
         # For emails that expect no reply for recipients, e.g., registration,
         # reset password, etc.
         "no_reply": {
-            "host": "smtp.gmail.com",
-            "username": "blah@blah.com",
-            "password": "password",
-            "port": 587,
-            "use_tls": True,
+            "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+            "OPTIONS": {
+                "host": "smtp.gmail.com",
+                "username": "blah@blah.com",
+                "password": "password",
+                "port": 587,
+                "use_tls": True,
+            },
         },
 
         # For sending notifications like submission of flow sessions.
         "notification": {
-            "host": "smtp.gmail.com",
-            "username": "blah@blah.com",
-            "password": "password",
-            "port": 587,
-            "use_tls": True,
+            "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+            "OPTIONS": {
+                "host": "smtp.gmail.com",
+                "username": "blah@blah.com",
+                "password": "password",
+                "port": 587,
+                "use_tls": True,
+            },
         },
 
         # For sending feedback email to students in grading interface.
         "grader_feedback": {
-            "host": "smtp.gmail.com",
-            "username": "blah@blah.com",
-            "password": "password",
-            "port": 587,
-            "use_tls": True,
+            "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+            "OPTIONS": {
+                "host": "smtp.gmail.com",
+                "username": "blah@blah.com",
+                "password": "password",
+                "port": 587,
+                "use_tls": True,
+            },
         },
 
         # For student to send email to course staff in flow pages
         "student_interact": {
-            "host": "smtp.gmail.com",
-            "username": "blah@blah.com",
-            "password": "password",
-            "port": 587,
-            "use_tls": True,
+            "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+            "OPTIONS": {
+                "host": "smtp.gmail.com",
+                "username": "blah@blah.com",
+                "password": "password",
+                "port": 587,
+                "use_tls": True,
+            },
         },
 
         # For enrollment request email sent to course instructors
         "enroll": {
-            "host": "smtp.gmail.com",
-            "username": "blah@blah.com",
-            "password": "password",
-            "port": 587,
-            "use_tls": True,
+            "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+            "OPTIONS": {
+                "host": "smtp.gmail.com",
+                "username": "blah@blah.com",
+                "password": "password",
+                "port": 587,
+                "use_tls": True,
+            },
         },
-    }
+    })
 
-    # This will be used as default connection when other keys are not set.
-    EMAIL_CONNECTION_DEFAULT = "robot"
+    # Use the robot mailer as the fallback for purposes not configured above.
+    MAILERS["default"] = MAILERS["robot"]
 
     NO_REPLY_EMAIL_FROM = "Noreply <noreply_example@example.com>"
     NOTIFICATION_EMAIL_FROM = "Notification <notification_example@example.com>"
@@ -385,36 +410,61 @@ RELATE_SHOW_EDITOR_FORM = True
 
 # }}}
 
-# {{{ docker
+# {{{ grading agents
 
-# A string containing the image ID of the docker image to be used to run
-# student Python code. Docker should download the image on first run.
-RELATE_DOCKER_RUNPY_IMAGE = "inducer/relate-runcode-python-amd64"
+# Standalone rootless grading agents; Django never connects to Docker/Podman.
+# HTTPS origins (no credentials, path prefixes, query strings or fragments).
+RELATE_GRADING_AGENTS = ["https://grader.example.edu:9443"]
+# Testing only: permit HTTP on exact localhost, 127.0.0.1 or [::1] origins.
+# Also set insecure_localhost=true on the agent; localhost is pinned to 127.0.0.1.
+# RELATE_GRADING_AGENTS = ["http://localhost:9443"]
+RELATE_GRADING_INSECURE_LOCALHOST = False
+# All three PEM files are required for HTTPS, even when mixed with local HTTP.
+# They may be omitted for an all-HTTP localhost test setup. Never proxy/forward
+# the unauthenticated local agent to other users or hosts.
+# Server certificates and hostnames are verified.
+RELATE_GRADING_CA_CERT = "/etc/relate/grading/ca.pem"
+RELATE_GRADING_CLIENT_CERT = "/etc/relate/grading/client.pem"
+RELATE_GRADING_CLIENT_KEY = "/etc/relate/grading/client-key.pem"
 
-# A URL pointing to the Docker command interface which RELATE should use
-# to spawn containers for student code.
-RELATE_DOCKER_URL = "unix://var/run/docker.sock"
-# for podman
-# RELATE_DOCKER_URL = f"unix://run/user/{os.getuid()}/podman/podman.sock"
+# Required unless a question supplies docker_image; there is no default image.
+# Replace this illustrative reference with a real image and its registry digest.
+# Both this default and page docker_image overrides must match the centralized
+# RELATE_GRADING_ALLOWED_IMAGES policy below; agents trust frontend selection.
+# Images run /opt/runcode/runcode with no arguments, not the legacy HTTP runner.
+# After imports, always emit and flush exact ASCII RELATE-RUNCODE-READY\n on
+# stdout before reading one JSON request from stdin through EOF, then write
+# exactly one JSON response to stdout and exit. No other protocol stdout is allowed.
+RELATE_GRADING_IMAGE = (
+    # "registry.example.edu/relate/graders/python@sha256:"
+    # "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    "docker.io/inducer/relate-runcode-v2-python-amd64:latest"
+)
 
-RELATE_DOCKER_TLS_CONFIG = None
+# Case-sensitive fnmatch patterns; empty or unset denies ALL images, even cached
+# ones. Prefer exact digest references. A namespace wildcard such as
+# "registry.example.edu/relate/graders/*" trusts every matching image and tag.
+RELATE_GRADING_ALLOWED_IMAGES = [RELATE_GRADING_IMAGE]
 
-# Example setup for targeting remote Docker instances
-# with TLS authentication:
-
-# RELATE_DOCKER_URL = "https://relate.cs.illinois.edu:2375"
-#
-# import os.path
-# pki_base_dir = os.path.dirname(__file__)
-#
-# import docker.tls
-# RELATE_DOCKER_TLS_CONFIG = docker.tls.TLSConfig(
-#     client_cert=(
-#         os.path.join(pki_base_dir, "client-cert.pem"),
-#         os.path.join(pki_base_dir, "client-key.pem"),
-#         ),
-#     ca_cert=os.path.join(pki_base_dir, "ca.pem"),
-#     verify=True)
+# Seconds; admission is separate from the accepted attempt's deadline.
+RELATE_GRADING_ADMISSION_TIMEOUT = 15
+# One request timer covers TCP/TLS, headers and body. Stdlib DNS resolution
+# cannot be cancelled and may exceed this bound; use a reliable local resolver
+# with bounded DNS timeouts. The client does not spawn DNS/probe worker threads.
+RELATE_GRADING_HTTP_TIMEOUT = 5
+# Caps a probe and the shared discovery pass; at least half of the remaining
+# admission window is reserved for POST, rather than probing every agent first.
+RELATE_GRADING_STATUS_TIMEOUT = 1
+RELATE_GRADING_STATUS_CACHE_SECONDS = 2
+RELATE_GRADING_POLL_INTERVAL = 0.25
+# Separate preparation allowance, at most the agent's pull_timeout; zero means
+# cache-only (no waiting for pulls). Execution gets the question's full timeout,
+# at most the agent's max_timeout, without unused preparation time added to it.
+# Polling allows both phases plus cleanup slack; match the agent's CLI bounds.
+RELATE_GRADING_PREPARATION_TIMEOUT = 60
+RELATE_GRADING_CLEANUP_TIMEOUT = 30
+# Bounds the entire result envelope (including figures); match agent output limits.
+RELATE_GRADING_MAX_RESULT_BYTES = 16 * 1024 * 1024
 
 # }}}
 

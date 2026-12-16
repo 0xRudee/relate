@@ -12,7 +12,7 @@ readme = "README.rst"
 license = "MIT"
 dependencies = [
     # upgrade django-stubs below when bumping this
-    "django>=6.0.7,<7",
+    "django>=6.1,<7",
 
     "django-crispy-forms>=1.13.0",
     "crispy-bootstrap5~=2026.3",
@@ -20,14 +20,14 @@ dependencies = [
     "django-yamlfield",
     "django-stubs-ext",
     "markdown~=3.7",
-    "minijinja>=2.7.0,<3",
+    "minijinja>=2.7.0,<4",
     "pymbolic>=2024.2.2",
     "sympy>=1.13.3",
     "pyyaml>=6.0.2",
     "dulwich>=1.2.5",
     "paramiko>=3.5.1",
     "slixmpp>=1.8.3,<2",
-    "docker>=7.1.0,<8",
+
     "pygments>=2.6.1,<3",
     "unicodecsv>=0.14.1,<0.15",
     "pysaml2>=7.5.2,<8",
@@ -41,7 +41,7 @@ dependencies = [
     "html5lib~=1.1",
     "pytools>=2024.1.8",
     "colorama>=0.4.6",
-    "social-auth-app-django>=5.4.1,<7",
+    "social-auth-app-django>=7.2,<9",
     "urllib3>=2.7.0,<3",
     "typing_extensions>=4.14.1",
     "typed-argparse>=0.3.1",
@@ -49,7 +49,7 @@ dependencies = [
     "pydantic~=2.13",
 
     # needed by pydantic EmailStr
-    "email-validator~=2.3.0",
+    "email-validator>=2.3,<2.5",
     "annotated-types>=0.7,<0.9",
 
     "packaging>=25",
@@ -64,6 +64,9 @@ dependencies = [
     # Hard dependency to resolve vulnerability
     # https://github.com/inducer/relate/security/dependabot/130
     "cryptography>=50.0.0",
+
+    # Used for AI-assisted grading (see doc/flow.rst, :ref:`ai-grading`).
+    "openai>=1.0,<4",
 ]
 
 [project.optional-dependencies]
@@ -99,10 +102,10 @@ dev = [
     "safety>=3.2.11,<4",
     # workaround for:
     # https://github.com/pyupio/safety/issues/784
-    "typer<0.28",
+    "typer<0.30",
 
     # <9 because of https://github.com/sphinx-doc/sphinx/issues/3866#issuecomment-311181219
-    "sphinx>=8.1.3,<10",
+    "sphinx>=8.1.3,<9",
     "furo>=2024.8.6,<2026",
     "sphinx-copybutton>=0.5.2,<0.6",
     "django-upgrade>=1.22.1,<2",
@@ -115,7 +118,7 @@ dev = [
     "matplotlib",
 ]
 mypy = [
-    "django-stubs[compatible-mypy]>=6.0,<6.2",
+    "django-stubs[compatible-mypy]>=6.1,<6.2",
     { include-group = "types" },
 ]
 types = [
@@ -127,6 +130,10 @@ types = [
 ]
 
 [tool.uv]
+# pysaml2 pins xmlschema<3, which pulls in elementpath<5. That version cannot
+# import with Python 3.15's Unicode 17 data. Remove when pysaml2 lifts its cap.
+# https://github.com/IdentityPython/pysaml2/issues/1043
+override-dependencies = ["xmlschema>=4.3.2,<5"]
 
 [tool.uv.sources]
 django-yamlfield = { git = "https://github.com/bakatrouble/django-yamlfield.git", rev = "c92d0373d12a02d1e52fb09b44010f156111d7ea" }
@@ -138,11 +145,17 @@ django-yamlfield = { git = "https://github.com/bakatrouble/django-yamlfield.git"
 # is merged.
 pysaml2 = { git = "https://github.com/ascii-dev/pysaml2.git", rev = "26f4ca7d5a156b9a13e0cac0c8e3f61f558a56b0" }
 
+[tool.uv.extra-build-variables]
+# slixmpp = { PYO3_USE_ABI3_FORWARD_COMPATIBILITY = "1" }
+# granian = { PYO3_USE_ABI3_FORWARD_COMPATIBILITY = "1" }
+
 [tool.hatch.build.targets.sdist]
 include = [
     "course",
     "accounts",
     "relate",
+    "grading-run-agent",
+    "docker-image-run-py",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -150,7 +163,13 @@ include = [
     "course",
     "accounts",
     "relate",
+    "grading-run-agent/relate_grading_protocol",
 ]
+# Installs relate_grading_protocol as a top-level package. Unlike force-include,
+# this does not copy a snapshot into editable installs, which would shadow the
+# source tree that dev-mode-dirs puts on the path.
+sources = {"grading-run-agent" = ""}
+dev-mode-dirs = [".", "grading-run-agent"]
 
 [tool.ruff]
 preview = true
@@ -272,6 +291,7 @@ python_files = [
 markers = [
     "slow: marks tests as slow (run with '--slow')",
     "postgres: mark test as postgres specific",
+    "network: requires external network access (run with '--network')",
 ]
 
 [tool.typos.default]
@@ -304,6 +324,7 @@ extend-exclude = [
 ]
 
 [tool.basedpyright]
+extraPaths = ["grading-run-agent"]
 reportImplicitStringConcatenation = "none"
 reportUnnecessaryIsInstance = "none"
 reportUnusedCallResult = "none"
@@ -347,7 +368,7 @@ include = [
 
 [[tool.basedpyright.executionEnvironments]]
 root = "tests"
-extraPaths = ["."]
+extraPaths = [".", "grading-run-agent"]
 
 reportAny = "none"
 reportArgumentType = "hint"

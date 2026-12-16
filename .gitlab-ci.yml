@@ -23,6 +23,8 @@ stages:
 .test-template: &test
   <<: *install-deps
   script:
+    # The parser parity tests transpile TypeScript with the npm dev dependency.
+    - npm ci --ignore-scripts
     - "bash ./.ci/run-tests-for-ci.sh"
   stage: tests
   except:
@@ -44,7 +46,7 @@ basedpyright:
   <<: *quality
   variables:
     RELATE_LOCAL_TEST_SETTINGS: './local_settings_example.py'
-  script: uv run basedpyright
+  script: uv run basedpyright --baselinemode=auto
 
 safety:
   <<: *quality
@@ -58,6 +60,12 @@ Python 3 Expensive:
   <<: *test
   variables:
     RL_CI_TEST: expensive
+  needs: [setup]
+
+Python 3 Network:
+  <<: *test
+  variables:
+    RL_CI_TEST: network
   needs: [setup]
 
 Python 3 CLI Tool:

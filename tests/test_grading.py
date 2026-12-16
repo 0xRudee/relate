@@ -40,6 +40,12 @@ from tests.base_test_mixins import (
 from tests.utils import mock
 
 
+GRADER_FEEDBACK_MAIL_SETTINGS = {"MAILERS": {
+    "default": {"BACKEND": "django.core.mail.backends.locmem.EmailBackend"},
+    "grader_feedback": {"BACKEND": "tests.resource.MyFakeEmailBackend"},
+}}
+
+
 class SingleCourseQuizPageGradeInterfaceTestMixin(SingleCourseQuizPageTestMixin):
 
     page_id = "anyup"
@@ -174,11 +180,7 @@ class SingleCourseQuizPageGradeInterfaceTest(
         self.assertIn("Dear user", mail.outbox[0].body)
 
     @override_settings(
-        EMAIL_CONNECTIONS={
-            "grader_feedback": {
-                "backend": "tests.resource.MyFakeEmailBackend",
-            },
-        },
+        **GRADER_FEEDBACK_MAIL_SETTINGS,
         GRADER_FEEDBACK_EMAIL_FROM="my_feedback_from_email@example.com"
     )
     def test_feedback_notify_with_grader_feedback_connection(self):
@@ -187,21 +189,12 @@ class SingleCourseQuizPageGradeInterfaceTest(
             "notify": "on"
         }
 
-        from django.core.mail import get_connection
-        connection = get_connection(
-            backend="django.core.mail.backends.locmem.EmailBackend")
-
-        with mock.patch("django.core.mail.get_connection") as mock_get_connection:
-            mock_get_connection.return_value = connection
-            self.submit_page_human_grading_by_page_id_and_test(
-                self.page_id, grade_data_extra_kwargs=grade_data_extra_kwargs)
-            self.assertEqual(len(mail.outbox), 1)
-            self.assertEqual(mail.outbox[0].from_email,
-                             "my_feedback_from_email@example.com")
-            self.assertEqual(
-                mock_get_connection.call_args[1]["backend"],
-                "tests.resource.MyFakeEmailBackend"
-            )
+        self.submit_page_human_grading_by_page_id_and_test(
+            self.page_id, grade_data_extra_kwargs=grade_data_extra_kwargs)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].from_email,
+                         "my_feedback_from_email@example.com")
+        self.assertEqual(mail.outbox[0].sent_using, "grader_feedback")
 
         # make sure the name (appellation) is in the email body, not the masked one
         self.assertIn(
@@ -300,11 +293,7 @@ class SingleCourseQuizPageGradeInterfaceTest(
             mail.outbox[0].body)
 
     @override_settings(
-        EMAIL_CONNECTIONS={
-            "grader_feedback": {
-                "backend": "tests.resource.MyFakeEmailBackend",
-            },
-        },
+        **GRADER_FEEDBACK_MAIL_SETTINGS,
         GRADER_FEEDBACK_EMAIL_FROM="my_feedback_from_email@example.com"
     )
     def test_notes_and_notify_with_grader_feedback_connection(self):
@@ -313,26 +302,17 @@ class SingleCourseQuizPageGradeInterfaceTest(
             "notify_instructor": "on"
         }
 
-        from django.core.mail import get_connection
-        connection = get_connection(
-            backend="django.core.mail.backends.locmem.EmailBackend")
+        with self.temporarily_switch_to_user(self.ta_participation.user):
+            self.submit_page_human_grading_by_page_id_and_test(
+                self.page_id, grade_data_extra_kwargs=grade_data_extra_kwargs,
+                force_login_instructor=False)
 
-        with mock.patch("django.core.mail.get_connection") as mock_get_connection:
-            mock_get_connection.return_value = connection
-            with self.temporarily_switch_to_user(self.ta_participation.user):
-                self.submit_page_human_grading_by_page_id_and_test(
-                    self.page_id, grade_data_extra_kwargs=grade_data_extra_kwargs,
-                    force_login_instructor=False)
-
-            self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(len(mail.outbox), 1)
 
         self.assertIn(self.course.notify_email, mail.outbox[0].recipients())
         self.assertEqual(mail.outbox[0].from_email,
                          "my_feedback_from_email@example.com")
-        self.assertEqual(
-            mock_get_connection.call_args[1]["backend"],
-            "tests.resource.MyFakeEmailBackend"
-        )
+        self.assertEqual(mail.outbox[0].sent_using, "grader_feedback")
 
         # make sure the name (appellation) is in the email body, not the masked one
         self.assertIn(
@@ -427,6 +407,45 @@ class SingleCourseQuizPageGradeInterfaceTest(
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(mock_get_feedback.call_count, 1)
 
+    def test_viewing_prev_grade_shows_readonly_grading_form(self):
+        self.submit_page_human_grading_by_page_id_and_test(
+            self.page_id,
+            grade_data={"grade_points": "4", "released": "on"},
+            grade_data_extra_kwargs={"feedback_text": "Historical feedback"},
+            expected_grades=4)
+
+        url = self.get_page_grading_url_by_page_id(self.page_id)
+        with self.temporarily_switch_to_user(self.instructor_participation.user):
+            response = self.client.get(url)
+            grade_id = response.context["shown_grade"].pk
+            self.assertNotContains(response, "<fieldset disabled>")
+            self.assertNotIn(
+                "disabled",
+                response.context["grading_form"]["feedback_text"].field.widget.attrs)
+            self.assertContains(response, "$(document).ready(addGradeUI);")
+
+        self.submit_page_human_grading_by_page_id_and_test(
+            self.page_id,
+            grade_data={"grade_points": "5", "released": "on"},
+            grade_data_extra_kwargs={"feedback_text": "Current feedback"},
+            expected_grades=5)
+
+        with self.temporarily_switch_to_user(self.instructor_participation.user):
+            response = self.client.get(f"{url}?grade_id={grade_id}")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "<fieldset disabled>")
+        self.assertNotContains(response, "<fieldset disabled inert>")
+        self.assertTrue(
+            response.context["grading_form"]["feedback_text"].field.widget.attrs["disabled"])
+        self.assertIn("Historical feedback", response.context["grading_form_html"])
+        self.assertNotIn("Current feedback", response.context["grading_form_html"])
+        self.assertEqual(
+            response.context["grading_form"]["grade_percent"].value(),
+            100 * 4 / response.context["max_points"])
+        self.assertNotContains(response, "$(document).ready(addGradeUI);")
+        self.assertNotContains(response, "$(document).ready(addSubmitNext);")
+
     def test_viewing_prev_grade_may_not_post_grade(self):
         grade_data = {
             "grade_points": "4",
@@ -445,6 +464,19 @@ class SingleCourseQuizPageGradeInterfaceTest(
             )
             self.assertEqual(resp.status_code, 200)
         self.assertGradeHistoryItemsCount(page_ordinal=ordinal, expected_count=3)
+
+    def test_grade_not_persisted_if_session_regrade_fails(self):
+        # Saving a human grade and recomputing the session grade must be atomic.
+        from course.models import FlowPageVisitGrade
+
+        n_grades = FlowPageVisitGrade.objects.count()
+        with mock.patch("course.flow.grade_flow_session") as mock_grade_session:
+            mock_grade_session.side_effect = RuntimeError("session regrade failed")
+            with self.assertRaises(RuntimeError):
+                self.post_grade_by_page_id(
+                    self.page_id, {"grade_points": "4", "released": "on"})
+
+        self.assertEqual(FlowPageVisitGrade.objects.count(), n_grades)
 
     # }}}
 

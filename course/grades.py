@@ -41,6 +41,7 @@ from django.core.exceptions import (
     SuspiciousOperation,
 )
 from django.db import connection, transaction
+from django.db.models import Exists, OuterRef, Q
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.timezone import now
@@ -53,6 +54,7 @@ from course.constants import (
     ParticipationStatus,
 )
 from course.flow import adjust_flow_session_page_data
+from course.gradebook import get_gradebook_participations, stats_only_participants
 from course.models import (
     FlowPageVisit,
     FlowSession,
@@ -60,6 +62,8 @@ from course.models import (
     GradeStateMachine,
     GradingOpportunity,
     Participation,
+    ParticipationPermission,
+    ParticipationRolePermission,
 )
 from course.utils import course_view, render_course_page
 from course.views import get_now_or_fake_time
@@ -84,12 +88,14 @@ if TYPE_CHECKING:
 # {{{ student grade book
 
 @course_view
-def view_participant_grades(pctx, participation_id=None):
+def view_participant_grades(pctx: CoursePageContext,
+        participation_id: str | None = None):
     if pctx.participation is None:
         raise PermissionDenied(_("must be enrolled to view grades"))
 
     if participation_id is not None:
-        grade_participation = Participation.objects.get(id=int(participation_id))
+        grade_participation = get_object_or_404(Participation,
+                id=int(participation_id), course=pctx.course)
     else:
         grade_participation = pctx.participation
 
@@ -173,14 +179,13 @@ def view_participant_grades(pctx, participation_id=None):
 # {{{ participant list
 
 @course_view
-def view_participant_list(pctx):
+def view_participant_list(pctx: CoursePageContext) -> http.HttpResponse:
     if not pctx.has_permission(PPerm.view_gradebook):
         raise PermissionDenied(_("may not view grade book"))
 
-    participations = list(Participation.objects
-            .filter(
-                course=pctx.course)
-            .order_by("id")
+    participations = list(get_gradebook_participations(
+                pctx.course, stats_only_participants(pctx.request))
+            .order_by("user__username")
             .select_related("user"))
 
     return render_course_page(pctx, "course/gradebook-participant-list.html", {
@@ -218,7 +223,7 @@ class GradeInfo:
     grade_state_machine: GradeStateMachine
 
 
-def get_grade_table(course: Course) -> tuple[
+def get_grade_table(course: Course, stats_only: bool = True) -> tuple[
         list[Participation], list[GradingOpportunity], list[list[GradeInfo]]]:
 
     # NOTE: It's important that these queries are sorted consistently,
@@ -230,10 +235,8 @@ def get_grade_table(course: Course) -> tuple[
                 )
             .order_by("identifier"))
 
-    participations = list(Participation.objects
-            .filter(
-                course=course,
-                status=ParticipationStatus.active)
+    participations = list(get_gradebook_participations(course, stats_only)
+            .filter(status=ParticipationStatus.active)
             .order_by("id")
             .select_related("user"))
 
@@ -289,16 +292,16 @@ def get_grade_table(course: Course) -> tuple[
 
 
 @course_view
-def view_gradebook(pctx):
+def view_gradebook(pctx: CoursePageContext) -> http.HttpResponse:
     if not pctx.has_permission(PPerm.view_gradebook):
         raise PermissionDenied(_("may not view grade book"))
 
-    participations, grading_opps, grade_table = get_grade_table(pctx.course)
+    participations, grading_opps, grade_table = get_grade_table(
+            pctx.course, stats_only_participants(pctx.request))
 
-    def grade_key(entry):
+    def grade_key(entry: tuple[Participation, list[GradeInfo]]) -> str:
         (participation, _grades) = entry
-        return (participation.user.last_name.lower(),
-                    participation.user.first_name.lower())
+        return participation.user.username
 
     grade_table = sorted(zip(participations, grade_table, strict=True), key=grade_key)
 
@@ -311,11 +314,12 @@ def view_gradebook(pctx):
 
 
 @course_view
-def export_gradebook_csv(pctx):
+def export_gradebook_csv(pctx: CoursePageContext) -> http.HttpResponse:
     if not pctx.has_permission(PPerm.batch_export_grade):
         raise PermissionDenied(_("may not batch-export grades"))
 
-    participations, grading_opps, grade_table = get_grade_table(pctx.course)
+    participations, grading_opps, grade_table = get_grade_table(
+            pctx.course, stats_only_participants(pctx.request))
 
     from io import StringIO
     csvfile = StringIO()
@@ -404,6 +408,100 @@ class ModifySessionsForm(StyledForm):
                 Submit("regrade", _("Regrade ended sessions")))
         self.helper.add_input(
                 Submit("recalculate", _("Recalculate grades of ended sessions")))
+
+
+class AIGradeFlowPageForm(StyledForm):
+    def __init__(self, page_ids: list[str], *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+
+        self.fields["page_id"] = forms.ChoiceField(
+                choices=tuple(
+                    (pid, pid)
+                    for pid in page_ids),
+                label=_("Page ID"))
+        self.fields["redraft_ai_grades"] = forms.BooleanField(
+                label=_("Re-draft existing AI drafts"),
+                required=False,
+                initial=False)
+        self.fields["override_human_grades"] = forms.BooleanField(
+                label=_("Override existing human grades"),
+                required=False,
+                initial=False)
+
+        self.fields["retry_count"] = forms.IntegerField(
+                label=_("Malformed response retry count"),
+                min_value=0,
+                initial=2,
+                help_text=_("Number of additional generation attempts after a "
+                    "malformed response. Use 0 to disable retries."))
+        self.fields["stop_on_malformed_output"] = forms.BooleanField(
+                label=_("Stop on malformed output"),
+                required=False,
+                initial=False,
+                help_text=_("Stop the batch after exhausting retries. Otherwise, "
+                    "continue grading and report all failures at the end."))
+
+        self.helper.add_input(
+                Submit("ai_grade", _("Draft AI grades")))
+
+
+def get_ai_gradable_page_ids(
+        pctx: CoursePageContext, flow_id: str) -> list[str]:
+    from course.content import get_flow_desc
+    from course.page.base import PageBaseWithHumanTextFeedback
+    from course.utils import PageInstanceCache
+
+    flow_desc = get_flow_desc(
+            pctx.repo, pctx.course, flow_id, pctx.course_commit_sha)
+    page_cache = PageInstanceCache(pctx.repo, pctx.course, flow_id)
+
+    return [
+            f"{group_desc.id}/{page_desc.id}"
+            for group_desc in flow_desc.groups
+            for page_desc in group_desc.pages
+            if isinstance(
+                page := page_cache.get_page(
+                    group_desc.id, page_desc.id, pctx.course_commit_sha),
+                PageBaseWithHumanTextFeedback)
+            and page.supports_ai_grading()]
+
+
+@course_view
+def ai_grade_by_opportunity(
+        pctx: CoursePageContext, opp_id: str) -> http.HttpResponse:
+    if not pctx.has_permission(PPerm.view_gradebook):
+        raise PermissionDenied(_("may not view grade book"))
+    if not pctx.has_permission(PPerm.assign_grade):
+        raise PermissionDenied(_("may not assign grades"))
+    if not pctx.has_permission(PPerm.use_ai_drafting):
+        raise PermissionDenied(_("may not use AI drafting"))
+
+    opportunity = get_object_or_404(GradingOpportunity, id=int(opp_id))
+    if pctx.course != opportunity.course:
+        raise SuspiciousOperation(_("opportunity from wrong course"))
+    if not opportunity.flow_id:
+        raise SuspiciousOperation(_("opportunity has no flow"))
+
+    page_ids = get_ai_gradable_page_ids(pctx, opportunity.flow_id)
+    form = AIGradeFlowPageForm(
+            page_ids, pctx.request.POST if pctx.request.method == "POST" else None)
+    if pctx.request.method == "POST" and form.is_valid():
+        group_id, page_id = form.cleaned_data["page_id"].split("/", 1)
+
+        from course.tasks import batch_ai_grade_flow_page
+        async_res = batch_ai_grade_flow_page.delay(
+                pctx.course.id, opportunity.flow_id, group_id, page_id,
+                override_human_grades=form.cleaned_data["override_human_grades"],
+                redraft_ai_grades=form.cleaned_data["redraft_ai_grades"],
+                retry_count=form.cleaned_data["retry_count"],
+                stop_on_malformed_output=form.cleaned_data["stop_on_malformed_output"],
+                initiated_by_id=pctx.request.user.pk)
+        return redirect("relate-monitor_task", async_res.id)
+
+    return render_course_page(pctx, "course/ai-grade-by-opp.html", {
+        "opportunity": opportunity,
+        "ai_grade_form": form if page_ids else None,
+        })
 
 
 RULE_TAG_NONE_STRING = "<<<NONE>>>"
@@ -533,12 +631,26 @@ def view_grades_by_opportunity(
     # NOTE: It's important that these queries are sorted consistently,
     # also consistently with the code below.
 
-    participations = list(Participation.objects
-            .filter(
-                course=pctx.course,
-                status=ParticipationStatus.active)
+    # The table only needs this one permission; calling has_permission in the
+    # template would load all permissions separately for every participant.
+    argumentless = Q(argument__isnull=True) | Q(argument="")
+    role_permissions = ParticipationRolePermission.objects.filter(
+            argumentless,
+            role__course=pctx.course,
+            role__participation=OuterRef("pk"),
+            permission=PPerm.view_gradebook)
+    individual_permissions = ParticipationPermission.objects.filter(
+            argumentless,
+            participation=OuterRef("pk"),
+            permission=PPerm.view_gradebook)
+    participations = list(get_gradebook_participations(
+                pctx.course, stats_only_participants(pctx.request))
+            .filter(status=ParticipationStatus.active)
             .order_by("id")
-            .select_related("user"))
+            .select_related("user")
+            .prefetch_related("tags", "roles")
+            .annotate(can_view_gradebook=(
+                Exists(role_permissions) | Exists(individual_permissions))))
 
     grade_changes = list(GradeChange.objects
             .filter(opportunity=opportunity)
@@ -552,7 +664,9 @@ def view_grades_by_opportunity(
     if opportunity.flow_id:
         flow_sessions: list[FlowSession] | None = list(FlowSession.objects
                 .filter(
+                    course=pctx.course,
                     flow_id=opportunity.flow_id,
+                    participation_id__in=[p.pk for p in participations],
                     )
                 .order_by(
                     "participation__id",
@@ -597,9 +711,9 @@ def view_grades_by_opportunity(
             while (
                     fsess_idx < len(flow_sessions)
                     and (
-                        flow_sessions[fsess_idx].participation is None
+                        flow_sessions[fsess_idx].participation_id is None
                         or (
-                            not_none(flow_sessions[fsess_idx].participation).pk
+                            not_none(flow_sessions[fsess_idx].participation_id)
                             < participation.pk))):
                 fsess_idx += 1
 
@@ -607,10 +721,7 @@ def view_grades_by_opportunity(
 
             while (
                     fsess_idx < len(flow_sessions)
-                    and flow_sessions[fsess_idx].participation is not None
-                    and (
-                        not_none(flow_sessions[fsess_idx].participation).pk
-                        == participation.pk)):
+                    and flow_sessions[fsess_idx].participation_id == participation.pk):
                 my_flow_sessions.append(flow_sessions[fsess_idx])
                 fsess_idx += 1
 
@@ -663,7 +774,9 @@ def view_grades_by_opportunity(
     else:
         page_numbers = []
 
-    # No need to sort here, datatables resorts anyhow.
+    # Sort only after the ID-ordered merge above, matching grading navigation.
+    # The stable sort preserves start_time order for each participant's sessions.
+    grade_table.sort(key=lambda entry: entry[0].user.username)
 
     return render_course_page(pctx, "course/gradebook-by-opp.html", {
         "opportunity": opportunity,
@@ -727,7 +840,8 @@ def view_reopen_session(pctx: CoursePageContext, flow_session_id: str,
 
     request = pctx.request
 
-    session = get_object_or_404(FlowSession, id=int(flow_session_id))
+    session = get_object_or_404(FlowSession,
+            id=int(flow_session_id), course=pctx.course)
 
     from course.content import get_flow_desc
     try:
@@ -915,7 +1029,11 @@ def view_single_grade(pctx: CoursePageContext, participation_id: str,
         if not action_match:
             raise SuspiciousOperation(_("unknown action"))
 
-        session = FlowSession.objects.get(id=int(action_match.group(2)))
+        session = get_object_or_404(FlowSession,
+                id=int(action_match.group(2)),
+                course=pctx.course,
+                participation=participation,
+                flow_id=opportunity.flow_id)
         op = action_match.group(1)
 
         adjust_flow_session_page_data(
@@ -1666,7 +1784,7 @@ def download_all_submissions(pctx: CoursePageContext, flow_id: str):
 
 # {{{ edit_grading_opportunity
 
-class EditGradingOpportunityForm(StyledModelForm):
+class EditGradingOpportunityForm(StyledModelForm[GradingOpportunity]):
     def __init__(self, add_new: bool, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
 

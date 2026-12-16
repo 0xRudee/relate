@@ -14,13 +14,15 @@ Python package management and rollup/npm for JS/frontend package management.
 - `course/`: Core LMS business logic
 - `relate/`: Supporting functionality
 - `docker-image-run-py/`: Code for building the Python autograder Docker images
-- `frontend/`: JS frontend code (uses an ESLint configuration)
+- `frontend/`: TypeScript frontend code (uses Biome for linting/formatting)
 - `prairietest/`: Interoperability with PrairieTest test center management
 - `tests/`: pytest-driven test suite
 
 ## Linting
 
 Always ensure `uv run ruff check` passes before finishing a change.
+For frontend changes, also run `npm run lint`, `npm run typecheck`, and
+`npm run build`.
 
 ## Type Checking
 
@@ -45,3 +47,8 @@ uv run pytest --slow -n 4    # includes slow tests
 
 Both commands can take multiple minutes. Focus test runs on newly-created or
 modified tests rather than the full suite, and rely on CI for full coverage.
+
+## uv's cache and the sandbox
+
+Uv's cache sits outside the sandbox available to agents. Use
+a temporary uv cache directory to avoid permission prompts.

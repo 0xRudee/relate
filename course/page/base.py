@@ -31,6 +31,7 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    Literal,
     Self,
     TypeAlias,
     Union,  # pyright: ignore[reportDeprecated]
@@ -68,6 +69,7 @@ from course.validation import (
 from relate.utils import (
     StyledFormBase,
     StyledVerticalForm,
+    is_authed,
     string_concat,
 )
 
@@ -75,8 +77,9 @@ from relate.utils import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence, Set as AbstractSet
 
+    from course.ai_grading import AIGradeResult
     from course.models import Course, FlowSession
-    from course.repo import Repo_ish, RevisionID_ish
+    from course.repo import Repo, RevisionID_ish
 
 
 PageData: TypeAlias = dict[str, Any]
@@ -84,13 +87,42 @@ AnswerData: TypeAlias = dict[str, Any] | None
 GradeData: TypeAlias = dict[str, Any] | None
 
 
+@dataclass(frozen=True)
+class AIGradingSection:
+    """A labeled piece of grading evidence, independent of any AI provider.
+
+    *format* describes the raw *content*; it does not request rendering or
+    fetching resources referenced by that content.
+    """
+
+    title: str
+    content: str
+    format: Literal["text", "markdown", "html", "python"]
+
+
+@dataclass(frozen=True)
+class AIGradingInput:
+    """Evidence and instructions for suggesting a human-component grade.
+
+    *rubric* and *instructions* are raw Markdown. *human_point_value* is the
+    maximum for the human component, if known, not the combined page grade.
+    Sections are an immutable, ordered tuple and may explicitly label missing
+    evidence. Constructing this value does not contact an AI provider.
+    """
+
+    rubric: str
+    human_point_value: float | None
+    instructions: str
+    sections: tuple[AIGradingSection, ...]
+
+
 __doc__ = """
 Stub Docs of Internals
 ======================
 
-.. class:: Repo_ish
+.. class:: Repo
 
-    See ``relate.utils.Repo_ish``.
+    See ``course.repo.Repo``.
 
 .. class:: Course
 
@@ -143,7 +175,7 @@ class PageContext:
     """
 
     course: Course
-    repo: Repo_ish
+    repo: Repo
     commit_sha: RevisionID_ish
     flow_session: FlowSession | None
     in_sandbox: bool = False
@@ -444,7 +476,7 @@ class PageBase(BaseModel, ABC):  # pyright: ignore[reportUnsafeMultipleInheritan
         # The following will create a new type adapter every time a new subclass
         # is created. Somewhat suboptimal, but there aren't very many.
         PageBase._discriminating_type_adapter = TypeAdapter(
-            Annotated[Union[tuple(PageBase._subclasses.values())],  # ruff:ignore[non-pep604-annotation-union]  # pyright: ignore[reportDeprecated]
+            Annotated[Union[tuple(PageBase._subclasses.values())],    # type: ignore[arg-type]  # ruff:ignore[non-pep604-annotation-union]  # pyright: ignore[reportDeprecated, reportArgumentType, reportInvalidTypeArguments, reportInvalidTypeForm]
             Field(discriminator="type")])
 
         # emphasize that this should be fully defined at this point
@@ -986,6 +1018,12 @@ class HumanTextFeedbackForm(StyledVerticalForm):
 
         self.point_value = point_value
 
+        self.fields["released"] = forms.BooleanField(
+                initial=True, required=False,
+                help_text=_("Whether the grade and feedback are to "
+                "be shown to student."),
+                label=_("Released"))
+
         self.fields["grade_percent"] = forms.FloatField(
                 min_value=0,
                 max_value=100 * MAX_EXTRA_CREDIT_FACTOR,
@@ -1015,6 +1053,7 @@ class HumanTextFeedbackForm(StyledVerticalForm):
         cm_widget, cm_help_text = get_codemirror_widget(
                     language_mode="markdown",
                     interaction_mode=editor_interaction_mode,
+                    line_wrapping=True,
                     additional_keys={
                         "Ctrl-;":
                         JsLiteral("rlUtils.goToNextPointsField"),
@@ -1050,14 +1089,6 @@ class HumanTextFeedbackForm(StyledVerticalForm):
                 initial=False, required=False,
                 help_text=_("Allow recipient to reply to this email?"),
                 label=_("May reply email to me"))
-        self.fields["released"] = forms.BooleanField(
-                initial=True, required=False,
-                help_text=_("Whether the grade and feedback are to "
-                "be shown to student. (If you would like to release "
-                "all grades at once, do not use this. Instead, use "
-                "the 'shown to students' checkbox for this 'grading "
-                "opportunity' in the grade book admin.)"),
-                label=_("Released"))
         self.fields["notes"] = forms.CharField(
                 widget=forms.Textarea(),
                 help_text=_("Internal notes, not shown to student"),
@@ -1087,7 +1118,7 @@ class HumanTextFeedbackForm(StyledVerticalForm):
 
         super().clean()
 
-    def cleaned_percent(self):
+    def cleaned_percent(self) -> float | None:
         if self.point_value is None:
             return self.cleaned_data["grade_percent"]
         else:
@@ -1111,6 +1142,16 @@ class HumanTextFeedbackForm(StyledVerticalForm):
             return max(candidate_percentages)
 
 
+class HumanTextFeedbackGradeData(BaseModel):
+    # Subclasses may store additional grading data alongside the human feedback.
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="allow")
+
+    released: bool
+    grade_percent: float | None
+    feedback_text: str
+    notes: str
+
+
 class PageBaseWithHumanTextFeedback(PageBase, ABC):
     """
     .. automethod:: human_feedback_point_value
@@ -1118,11 +1159,60 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
     Supports automatic computation of point values from textual feedback.
     See :ref:`points-from-feedback`.
     """
-    # FIXME This should use pydantic/validation
-    grade_data_attrs: ClassVar[list[str]] = [
-        "released", "grade_percent", "feedback_text", "notes"]
 
     rubric: Markup
+    grading_prompt: Markup | None = None
+
+    def supports_ai_grading(self) -> bool:
+        """Return whether this page explicitly supports AI grade suggestions."""
+        return False
+
+    def make_ai_grading_input(
+            self,
+            context: PageContext,
+            page_data: PageData,
+            answer_data: AnswerData,
+            grade_data: GradeData,
+            *,
+            previous_feedback: AnswerFeedback | None,
+            ) -> AIGradingInput | None:
+        """Build provider-independent evidence, or return *None* if unsupported.
+
+        Implementations must not execute submissions or fetch external resources.
+        *previous_feedback* is already available feedback, not a request to grade
+        the submission again. This method does not persist anything.
+        """
+        return None
+
+    def update_grade_data_from_ai_grading(
+            self,
+            context: PageContext,
+            page_data: PageData,
+            grade_data: GradeData,
+            suggestion: AIGradeResult,
+            ) -> GradeData:
+        """Merge a suggestion into an unreleased human grade without side effects.
+
+        Preserve page-specific data and internal notes. No grade is persisted,
+        released, or emailed; the caller is responsible for review and saving.
+        """
+        ai_notes = _(
+                "AI grading assessment\n"
+                "Human review: %(human_review)s\n"
+                "Confidence: %(confidence)s/100\n"
+                "Confidence justification: %(justification)s") % {
+                    "human_review": suggestion.human_review or _("Not requested"),
+                    "confidence": f"{suggestion.confidence.score_percent:g}",
+                    "justification": suggestion.confidence.justification,
+                }
+        existing_notes = (grade_data or {}).get("notes", "")
+        return {
+            **(grade_data or {}),
+            "released": False,
+            "grade_percent": suggestion.grade_percent,
+            "feedback_text": suggestion.feedback_text,
+            "notes": "\n\n".join(note for note in (existing_notes, ai_notes) if note),
+        }
 
     @abstractmethod
     def human_feedback_point_value(self,
@@ -1138,17 +1228,17 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
     def make_grading_form(
             self,
             page_context: PageContext,
-            page_data: Any,
-            grade_data: Any,
+            page_data: PageData,
+            grade_data: GradeData,
             ) -> StyledFormBase | None:
         human_feedback_point_value = self.human_feedback_point_value(
                 page_context, page_data)
 
         editor_interaction_mode = get_editor_interaction_mode(page_context)
         if grade_data is not None:
-            form_data = {}
-            for k in self.grade_data_attrs:
-                form_data[k] = grade_data[k]
+            form_data = HumanTextFeedbackGradeData.model_validate(
+                    grade_data).model_dump(
+                        include=set(HumanTextFeedbackGradeData.model_fields))
 
             return HumanTextFeedbackForm(human_feedback_point_value, form_data,
                     editor_interaction_mode=editor_interaction_mode,
@@ -1162,8 +1252,8 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
     def post_grading_form(
             self,
             page_context: PageContext,
-            page_data: Any,
-            grade_data: Any,
+            page_data: PageData,
+            grade_data: GradeData,
             post_data: Any,
             files_data: Any,
             ) -> StyledFormBase:
@@ -1180,18 +1270,18 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
             self,
             request: django.http.HttpRequest,
             page_context: PageContext,
-            page_data: Any,
-            grade_data: Any,
-            grading_form: Any,
+            page_data: PageData,
+            grade_data: GradeData,
+            grading_form: HumanTextFeedbackForm,
             files_data: Any
-            ):
-        if grade_data is None:
-            grade_data = {}
-        for k in self.grade_data_attrs:
-            if k == "grade_percent":
-                grade_data[k] = grading_form.cleaned_percent()
-            else:
-                grade_data[k] = grading_form.cleaned_data[k]
+            ) -> GradeData:
+        v_grade_data = HumanTextFeedbackGradeData.model_validate({
+            **(grade_data or {}),
+            "released": grading_form.cleaned_data["released"],
+            "grade_percent": grading_form.cleaned_percent(),
+            "feedback_text": grading_form.cleaned_data["feedback_text"],
+            "notes": grading_form.cleaned_data["notes"],
+        })
 
         if grading_form.cleaned_data["notify"] and page_context.flow_session:
             from course.utils import LanguageOverride
@@ -1199,7 +1289,7 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
                 from course.utils import will_use_masked_profile_for_email
                 from relate.utils import render_email_template
 
-                assert request.user.is_authenticated
+                assert is_authed(request.user)
                 assert page_context.flow_session.participation is not None
 
                 staff_email = [page_context.course.notify_email, request.user.email]
@@ -1207,7 +1297,7 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
                     "page_title": self.page_title(page_context, page_data),
                     "course": page_context.course,
                     "participation": page_context.flow_session.participation,
-                    "feedback_text": grade_data["feedback_text"],
+                    "feedback_text": v_grade_data.feedback_text,
                     "flow_session": page_context.flow_session,
                     "review_uri": page_context.page_uri,
                     "use_masked_profile":
@@ -1234,7 +1324,7 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
                     msg.connection = get_outbound_mail_connection("grader_feedback")
                 msg.send()
 
-        if (grading_form.cleaned_data["notes"]
+        if (v_grade_data.notes
                 and grading_form.cleaned_data["notify_instructor"]
                 and page_context.flow_session):
             from course.utils import LanguageOverride
@@ -1242,7 +1332,7 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
                 from course.utils import will_use_masked_profile_for_email
                 from relate.utils import render_email_template
 
-                assert request.user.is_authenticated
+                assert is_authed(request.user)
                 assert page_context.flow_session.user is not None
 
                 staff_email = [page_context.course.notify_email, request.user.email]
@@ -1260,7 +1350,7 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
                         "username": username,
                         "course": page_context.course,
                         "participation": page_context.flow_session.participation,
-                        "notes_text": grade_data["notes"],
+                        "notes_text": v_grade_data.notes,
                         "flow_session": page_context.flow_session,
                         "review_uri": page_context.page_uri,
                         "sender": request.user,
@@ -1286,7 +1376,7 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
                     msg.connection = get_outbound_mail_connection("grader_feedback")
                 msg.send()
 
-        return grade_data
+        return v_grade_data.model_dump(mode="json")
 
     @override
     def grading_form_to_html(self, request, page_context, grading_form, grade_data):
@@ -1319,27 +1409,28 @@ class PageBaseWithHumanTextFeedback(PageBase, ABC):
         if grade_data is None:
             return None
 
-        if not grade_data["released"]:
+        v_grade_data = HumanTextFeedbackGradeData.model_validate(grade_data)
+        if not v_grade_data.released:
             return None
 
-        if (grade_data["grade_percent"] is not None
-                or grade_data["feedback_text"]):
-            if grade_data["grade_percent"] is not None:
-                correctness = grade_data["grade_percent"]/100
+        if (v_grade_data.grade_percent is not None
+                or v_grade_data.feedback_text):
+            if v_grade_data.grade_percent is not None:
+                correctness = v_grade_data.grade_percent/100
                 feedback_text = f"<p>{get_auto_feedback(correctness)}</p>"
 
             else:
                 correctness = None
                 feedback_text = ""
 
-            if grade_data["feedback_text"]:
+            if v_grade_data.feedback_text:
                 feedback_text += (
                         string_concat(
                             "<p>",
                             _("The following feedback was provided"),
                             ":<p>")
                         + markup_to_html(
-                            page_context, grade_data["feedback_text"],
+                            page_context, v_grade_data.feedback_text,
                             use_jinja=False))
 
             return AnswerFeedback(

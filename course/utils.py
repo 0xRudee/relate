@@ -89,6 +89,8 @@ if TYPE_CHECKING:
     from ipaddress import IPv4Address, IPv6Address
     from types import TracebackType
 
+    from django_stubs_ext import StrOrPromise
+
     from course.models import (
         Course,
         ExamTicket,
@@ -97,7 +99,7 @@ if TYPE_CHECKING:
         FlowSession,
         Participation,
     )
-    from course.repo import Repo_ish, RevisionID_ish
+    from course.repo import Repo, RevisionID_ish
 
 # }}}
 
@@ -534,7 +536,7 @@ class CoursePageContext:
 
     course: Course
     participation: Participation | None
-    repo: Repo_ish
+    repo: Repo
     course_commit_sha: RevisionID_ish
 
     _permissions_cache: frozenset[tuple[str, str | None]] | None
@@ -641,7 +643,7 @@ class CoursePageContext:
 
 
 class FlowContext:
-    repo: Repo_ish
+    repo: Repo
     course: Course
     flow_id: str
     course_commit_sha: RevisionID_ish
@@ -649,7 +651,7 @@ class FlowContext:
 
     def __init__(
             self,
-            repo: Repo_ish,
+            repo: Repo,
             course: Course,
             flow_id: str,
             participation: Participation | None = None) -> None:
@@ -690,7 +692,7 @@ class FlowPageContext(FlowContext):
 
     def __init__(
             self,
-            repo: Repo_ish,
+            repo: Repo,
             course: Course,
             flow_id: str,
             page_ordinal: int,
@@ -831,13 +833,13 @@ def render_course_page(
 class PageInstanceCache:
     """Caches instances of :class:`course.page.Page`."""
 
-    repo: Repo_ish
+    repo: Repo
     course: Course
     flow_id: str
     flow_desc_cache: dict[RevisionID_ish, FlowDesc]
     page_cache: dict[Hashable, PageBase]
 
-    def __init__(self, repo: Repo_ish, course: Course, flow_id: str):
+    def __init__(self, repo: Repo, course: Course, flow_id: str):
         self.repo = repo
         self.course = course
         self.flow_id = flow_id
@@ -899,6 +901,7 @@ def repr_js(obj: Any) -> str:
 
 class CodeMirrorTextarea(forms.Textarea):
     @property
+    @override
     def media(self):
         return forms.Media(js=["bundle-codemirror.js"])
 
@@ -908,6 +911,7 @@ class CodeMirrorTextarea(forms.Textarea):
                  indent_unit: int,
                  autofocus: bool,
                  additional_keys: dict[str, JsLiteral],
+                 line_wrapping: bool,
                  **kwargs):
         super().__init__(attrs, **kwargs)
         self.language_mode = language_mode
@@ -915,6 +919,7 @@ class CodeMirrorTextarea(forms.Textarea):
         self.indent_unit = indent_unit
         self.autofocus = autofocus
         self.additional_keys = additional_keys
+        self.line_wrapping: bool = line_wrapping
 
     # TODO: Maybe add VSCode keymap?
     # https://github.com/replit/codemirror-vscode-keymap
@@ -932,6 +937,9 @@ class CodeMirrorTextarea(forms.Textarea):
 
         if self.language_mode is not None:
             extensions.append(JsLiteral(f"rlCodemirror.{self.language_mode}()"))
+
+        if self.line_wrapping:
+            extensions.append(JsLiteral("rlCodemirror.EditorView.lineWrapping"))
 
         additional_keys = [
             {
@@ -962,6 +970,7 @@ def get_codemirror_widget(
         *,
         autofocus: bool = False,
         additional_keys: dict[str, JsLiteral] | None = None,
+        line_wrapping: bool = False,
         ) -> tuple[CodeMirrorTextarea, str]:
     if additional_keys is None:
         additional_keys = {}
@@ -982,6 +991,7 @@ def get_codemirror_widget(
                     indent_unit=indent_unit,
                     autofocus=autofocus,
                     additional_keys=additional_keys,
+                    line_wrapping=line_wrapping,
                     ), help_text
 
 # }}}
@@ -991,6 +1001,7 @@ def get_codemirror_widget(
 
 class ProseMirrorTextarea(forms.Textarea):
     @property
+    @override
     def media(self):
         return forms.Media(js=["bundle-prosemirror.js"])
 
@@ -1120,7 +1131,7 @@ def csv_data_importable(file_contents, column_idx_list, header_count):
     spamreader = csv.reader(file_contents)
     n_header_row = 0
     try:
-        row0 = spamreader.__next__()
+        row0 = next(spamreader)
     except Exception as e:
         err_msg = type(e).__name__
         err_str = str(e)
@@ -1204,7 +1215,7 @@ def get_course_specific_language_choices() -> tuple[tuple[str, Any], ...]:
     all_options = ((settings.LANGUAGE_CODE, None), *tuple(settings.LANGUAGES))
     filtered_options_dict = OrderedDict(all_options)
 
-    def get_default_option() -> tuple[str, str]:
+    def get_default_option() -> tuple[str, StrOrPromise]:
         # For the default language used, if USE_I18N is True, display
         # "Disabled". Otherwise display its lang info.
         if not settings.USE_I18N:
@@ -1216,7 +1227,7 @@ def get_course_specific_language_choices() -> tuple[tuple[str, Any], ...]:
         return "", string_concat("{}: ".format(_("Default")), formatted_descr)
 
     def get_formatted_options(
-            lang_code: str, lang_descr: str | None) -> tuple[str, str]:
+            lang_code: str, lang_descr: str | None) -> tuple[str, StrOrPromise]:
         if lang_descr is None:
             lang_descr = OrderedDict(settings.LANGUAGES).get(lang_code)
             if lang_descr is None:
@@ -1275,7 +1286,7 @@ class RelateJinjaMacroBase:
     def __init__(
             self,
             course: Course | None,
-            repo: Repo_ish,
+            repo: Repo,
             commit_sha: bytes) -> None:
         self.course = course
         self.repo = repo

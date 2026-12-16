@@ -24,7 +24,6 @@ THE SOFTWARE.
 """
 
 import datetime
-import os
 import stat
 import unittest
 from copy import deepcopy
@@ -34,13 +33,20 @@ from zoneinfo import ZoneInfo
 import pytest
 from django.core.exceptions import ObjectDoesNotExist
 from django.test import Client, RequestFactory, TestCase, override_settings
-from dulwich.objects import Tree
 
 from course import content
 from course.datespec import InvalidDatespec, parse_date_spec
-from course.repo import SubdirRepoWrapper, get_repo_blob, get_repo_tree
+from course.repo import (
+    Repo,
+    RepoTree,
+    RepoTreeEntry,
+    SubdirRepoWrapper,
+    get_repo_blob,
+    get_repo_tree,
+)
 from tests import factories
 from tests.base_test_mixins import (
+    SINGLE_COURSE_SETUP_LIST,
     HackRepoMixin,
     MockAddMessageMixing,
     SingleCoursePageTestMixin,
@@ -48,6 +54,7 @@ from tests.base_test_mixins import (
     SingleCourseTestMixin,
     improperly_configured_cache_patch,
 )
+from tests.sample_repo import get_sample_git_repo
 from tests.test_sandbox import SingleCoursePageSandboxTestBaseMixin
 from tests.utils import mock
 
@@ -185,6 +192,14 @@ class YamlJinjaExpansionTest(SingleCoursePageSandboxTestBaseMixin, TestCase):
 
 class GetCourseCommitShaTest(SingleCourseTestMixin, TestCase):
     # test content.get_course_commit_sha
+    @classmethod
+    def setUpTestData(cls):
+        cls.courses_setup_list = deepcopy(SINGLE_COURSE_SETUP_LIST)
+        course_data = cls.courses_setup_list[0]["course"]
+        assert isinstance(course_data, dict)
+        course_data["git_source"] = get_sample_git_repo().as_uri()
+        super().setUpTestData()
+
     def setUp(self):
         super().setUp()
         self.valid_sha = self.course.active_git_commit_sha
@@ -258,6 +273,10 @@ class SubDirRepoTest(SingleCourseQuizPageTestMixin, MockAddMessageMixing, TestCa
 
     @classmethod
     def setUpTestData(cls):
+        cls.courses_setup_list = deepcopy(SINGLE_COURSE_SETUP_LIST)
+        course_data = cls.courses_setup_list[0]["course"]
+        assert isinstance(course_data, dict)
+        course_data["git_source"] = get_sample_git_repo().as_uri()
         super().setUpTestData()
 
         cls.course.course_root_path = "course_content"
@@ -266,7 +285,7 @@ class SubDirRepoTest(SingleCourseQuizPageTestMixin, MockAddMessageMixing, TestCa
     def test_validation_and_flow(self):
         repo = content.get_course_repo(self.course)
         assert isinstance(repo, SubdirRepoWrapper)
-        sha = repo.repo[self.subdir_branch_commit_ref.encode()].id
+        sha = repo.get_git_repo()[self.subdir_branch_commit_ref.encode()].id
 
         self.post_update_course_content(sha)
         self.assertAddMessageCallCount(2)
@@ -302,7 +321,7 @@ class GetRepoBlobTest(SingleCourseTestMixin, TestCase):
 
     def test_access_directory_content_type_error(self):
         path_parts = "course.yml", "cc.png"
-        full_name = os.path.join(*path_parts)
+        full_name = "/".join(path_parts)
         with self.pctx.repo as repo:
             with self.assertRaises(ObjectDoesNotExist) as cm:
                 get_repo_tree(
@@ -412,13 +431,13 @@ class TagProcessingHTMLParserAndLinkFixerTreeprocessorTest(
             # "FIFVSTDogY291cnNlOnRlc3QjYWJjZA==",
 
             # images
-            "https://raw.githubusercontent.com/inducer/relate/master/"
-            "doc/images/screenshot.png",
-            f"/course/test-course/file-version/{self.course.active_git_commit_sha}/images/cc.png",
+            ("https://raw.githubusercontent.com/inducer/relate/master/"
+            "doc/images/screenshot.png"),
+            "/course/test-course/f/images/cc.png",
 
             # object data
             'data="helloworld.swf"',
-            f"/course/test-course/file-version/{self.course.active_git_commit_sha}/images/cc.png",
+            "/course/test-course/f/images/cc.png",
         ]
 
         resp = self.get_page_sandbox_preview_response(markdown)
@@ -438,6 +457,13 @@ class TagProcessingHTMLParserAndLinkFixerTreeprocessorTest(
         ]
         if table_literals[0] not in resp.context["body"]:
             self.assertResponseContextContains(resp, "body", table_literals[1])
+
+    def test_media_scheme_removed(self):
+        reverse_func = mock.MagicMock()
+        processor = content.LinkFixerTreeprocessor(
+            mock.MagicMock(), None, b"abcdef", reverse_func)
+        self.assertIsNone(processor.process_url("media:images/classroom.jpeg"))
+        reverse_func.assert_not_called()
 
     def test_course_is_none(self):
         md = mock.MagicMock()
@@ -834,7 +860,7 @@ class MarkupToHtmlTest(SingleCoursePageTestMixin, TestCase):
         with self.pctx.repo as repo:
             text = "[this course](course:)"
             self.assertEqual(content.markup_to_html(
-                self.course, repo, self.course.active_git_commit_sha, text),
+                self.course, repo, self.pctx.course_commit_sha, text),
                 "<div class='relate-markup'>"
                 f'<p><a href="{self.course_page_url}">this course</a></p>'
                 "</div>")
@@ -853,29 +879,25 @@ class MarkupToHtmlTest(SingleCoursePageTestMixin, TestCase):
 class ListFlowIdsTest(unittest.TestCase):
     # test content.list_flow_ids
     def setUp(self):
-        fake_get_repo_blob = mock.patch("course.repo.get_repo_blob")
-        self.mock_get_repo_blob = fake_get_repo_blob.start()
-        self.addCleanup(fake_get_repo_blob.stop)
-        self.repo = mock.MagicMock()
-        self.commit_sha = mock.MagicMock()
-
         fake_get_repo_tree = mock.patch("course.content.get_repo_tree")
         self.mock_get_repo_tree = fake_get_repo_tree.start()
         self.addCleanup(fake_get_repo_tree.stop)
-        self.repo = mock.MagicMock()
+        self.repo = mock.MagicMock(spec=Repo)
         self.commit_sha = mock.MagicMock()
 
     def test_object_does_not_exist(self):
-        self.mock_get_repo_blob.side_effect = ObjectDoesNotExist()
+        self.mock_get_repo_tree.side_effect = ObjectDoesNotExist()
         self.assertEqual(content.list_flow_ids(self.repo, self.commit_sha), [])
 
     def test_result(self):
-        tree = Tree()
-        tree.add(b"not_a_flow.txt", stat.S_IFREG, b"not a flow")
-        tree.add(b"flow_b.yml", stat.S_IFREG, b"flow_b content")
-        tree.add(b"flow_a.yml", stat.S_IFREG, b"flow_a content")
-        tree.add(b"flow_c.yml", stat.S_IFREG, b"flow_c content")
-        tree.add(b"temp_dir", stat.S_IFDIR, b"a temp dir")
+        tree = mock.MagicMock(spec=RepoTree)
+        tree.items.return_value = [
+            RepoTreeEntry(b"not_a_flow.txt", stat.S_IFREG),
+            RepoTreeEntry(b"flow_b.yml", stat.S_IFREG),
+            RepoTreeEntry(b"flow_a.yml", stat.S_IFREG),
+            RepoTreeEntry(b"flow_c.yml", stat.S_IFREG),
+            RepoTreeEntry(b"temp_dir", stat.S_IFDIR),
+        ]
 
         self.mock_get_repo_tree.return_value = tree
 
